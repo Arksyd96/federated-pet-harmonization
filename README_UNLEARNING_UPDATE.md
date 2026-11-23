@@ -1,5 +1,5 @@
 # Journal de Développement — Harmonisation TEP par Unlearning VAE
-**Dernière mise à jour** : 20 Novembre 2026
+**Dernière mise à jour** : 23 Novembre 2026
 
 Ce fichier sert de **mémoire persistante** entre les sessions de travail (changements de poste, changements de modèle IA). Toute nouvelle observation, tentative ou conclusion doit être **ajoutée à la fin** sans supprimer les sections récentes ni les acquis architecturaux.
 
@@ -122,3 +122,9 @@ Le programme d'évaluation clinique sur la cohorte `curie` et les lésions est r
 ### C. Audit des Radiomiques Lésion & Dette Script Segmentation
 - **Audit `outputs/harmonization/*/lesion/mask_radiomics.csv` & `data/master_radiomics.csv`** : 253 patients ont des radiomiques `lesion` (`a100`: 39, `chb`: 81, `nantes`: 74, `rennes`: 58/59), mais uniquement sur `pet`, `earl1/2`, `gaussian-earl1/2` et d'anciens runs (`harmonized-pet-vae` / `harmonized-pet-standard-vae`) — **0 patient** n'a encore `harmonized-pet-gaussian` ni `curie` dans les CSV (bien que 101 patients aient déjà `harmonized-pet-gaussian.nii.gz` croppé dans `lesion/` depuis le 18 nov.). On conserve cet état tel quel pour le moment.
 - **À faire ultérieurement** : supprimer `scripts/inference/segment_curie_lion.py` et le remplacer par un script de segmentation LION générique applicable à n'importe quelle cohorte.
+
+---
+
+## 7. Transition de Poste — Travail en Remote-SSH sur `QUANTIF64` (23 Nov. 2026)
+
+- À partir du 23 nov. 2026, le développement, l'exécution des notebooks (`work_p11`) et les échanges Antigravity sont effectués directement sur **`QUANTIF64`** via **VS Code Remote-SSH (Tailscale)** (`/home/aghiles/deeplearning/federated-pet-harmonization`), en reprenant la session Antigravity existante sur le serveur plutôt qu'un poste Windows local séparé.
