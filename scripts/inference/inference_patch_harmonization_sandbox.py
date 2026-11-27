@@ -1,3 +1,4 @@
+import argparse
 import os
 import torch
 import torchio as tio
@@ -20,16 +21,17 @@ def process_subject(
     patch_size: tuple = (16, 64, 64),
     patch_overlap: tuple = (8, 16, 16),
     override: bool = False,
-    z_style_fixed: torch.Tensor = None
+    z_style_fixed: torch.Tensor = None,
+    sample_posterior: bool = True,
 ):
     subject = tio.utils.get_subjects_from_batch(batch)[0]
     subject_name = subject['subject_name']
     subj_out_dir = batch['subject_path'][0]
     
-    filename = f"{harmonization_mode}"
+    filename = harmonization_mode if sample_posterior else f"{harmonization_mode}-no-reparametrize"
     pred_path = os.path.join(subj_out_dir, f"harmonized-pet-{filename}.nii.gz")
     
-    print(f"\nTreating subject: {subject_name} ({curr_idx}/{length_loader}) [Mode: {harmonization_mode}]")
+    print(f"\nTreating subject: {subject_name} ({curr_idx}/{length_loader}) [Mode: {harmonization_mode} | sample_posterior={sample_posterior}]")
     
     if os.path.exists(pred_path):
         if not override:
@@ -89,7 +91,8 @@ def process_subject(
                 patch_norm, 
                 x_style_ref=None, 
                 z_style_fixed=current_z_style, 
-                alpha_style=current_alpha
+                alpha_style=current_alpha,
+                sample_posterior=sample_posterior,
             )
             
             # Dénormalisation
@@ -130,6 +133,7 @@ def main():
         #   - "original" : conserve le style propre du patient (avec alpha=1.0 -> 100% du style natif)
         "harmonization_mode": "gaussian",
         "global_gaussian_style": True,  # Si True en mode "gaussian", un seul vecteur aléatoire est partagé pour toute la cohorte
+        "sample_posterior": True,       # True = comportement normal du décodeur (False provoque des artefacts avec InstanceNorm3d)
         
         # Checkpoints disponibles documentés :
         # 1. Modèle sans dropout (à utiliser avec mode="original" et alpha=0.5)
@@ -163,12 +167,13 @@ def main():
         "fft_sigma": 7.5,
         "fft_learnable": False, # False = filtre fixe (pas de gradient)
         
-        # Configuration du Datamodule (via manifest.csv)
+        # Configuration du Datamodule (fonctionnement natif par split_config : 50×5 + 81 curie = 331)
         'datamodule': {
             "root_dir": "./data/PET-EARL/",
-            "manifest_csv": "./data/manifest.csv",
-            "active_domains": ["curie"],  # ex: ["a100", "chb", "curie", "lacassagne", "nantes", "rennes"]
-            "eval_splits": ["test"],      # ["test"], ["train"], ou ["train", "test"]
+            "split_config": [[0, 50], [0, 50], [0, 81], [0, 50], [0, 50], [0, 50]],
+            "manifest_csv": None,         # Mettre "./data/manifest.csv" pour basculer en mode manifeste
+            "active_domains": ["curie"],  # Utilisé uniquement si manifest_csv != None
+            "eval_splits": ["test"],      # Utilisé uniquement si manifest_csv != None
             "batch_size": 16,
             "patch_size": [16, 64, 64],
             "num_workers": 4,
@@ -178,9 +183,27 @@ def main():
     }
     # ------------------------------------------
 
+    parser = argparse.ArgumentParser(description="Inférence d'harmonisation VAE (Sandbox)")
+    parser.add_argument("--domains", nargs="+", default=None, help="Domaines à inférer (actif uniquement avec manifest_csv)")
+    parser.add_argument("--splits", nargs="+", default=None, help="Splits du manifeste (actif uniquement avec manifest_csv)")
+    parser.add_argument("--sample-posterior", action=argparse.BooleanOptionalAction, default=None,
+                        help="Active/désactive la reparamétrisation stochastique (--no-sample-posterior / --sample-posterior)")
+    parser.add_argument("--override", action="store_true", help="Écrase les fichiers existants")
+    args = parser.parse_args()
+
+    if args.domains is not None:
+        cfg['datamodule']['active_domains'] = args.domains
+    if args.splits is not None:
+        cfg['datamodule']['eval_splits'] = args.splits
+    if args.sample_posterior is not None:
+        cfg['sample_posterior'] = args.sample_posterior
+    if args.override:
+        cfg['override'] = True
+
     set_seed(cfg['SEED'], workers=True)
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"🚀 Initialisation de l'inférence Sandbox | Device : {device}")
+    src_desc = f"manifest={cfg['datamodule']['manifest_csv']} | domaines={cfg['datamodule']['active_domains']}" if cfg['datamodule']['manifest_csv'] else f"split_config={cfg['datamodule']['split_config']}"
+    print(f"🚀 Initialisation de l'inférence Sandbox | Device : {device} | sample_posterior={cfg['sample_posterior']} | {src_desc}")
 
     if not os.path.exists(cfg['ckpt_path']):
         raise FileNotFoundError(f"Checkpoint introuvable : {cfg['ckpt_path']}\nModifiez cfg['ckpt_path'] !")
@@ -244,7 +267,8 @@ def main():
             patch_size=cfg['patch_size'],
             patch_overlap=cfg['patch_overlap'],
             override=cfg['override'],
-            z_style_fixed=global_z_style
+            z_style_fixed=global_z_style,
+            sample_posterior=cfg['sample_posterior'],
         )
 
 if __name__ == "__main__":
