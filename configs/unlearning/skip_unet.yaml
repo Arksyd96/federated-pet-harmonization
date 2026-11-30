@@ -1,0 +1,102 @@
+SEED: 101
+WANDB_API_KEY: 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
+
+project_name: federated-pet
+dir_name: runs/skip-unet-unlearning-3d
+name: Skip-UNet 3D + Multi-Scale Unlearning (16x64x64, manifest)
+
+datamodule:
+    use_cache: true             # true -> CachedUnlearningDataModule (.npy float16) ; false -> TorchIO .nii.gz
+    root_dir: ./data/PET-EARL/
+    manifest_csv: ./data/manifest.csv
+    active_domains:
+        - a100
+        - chb
+        - lacassagne
+        - nantes
+        - rennes
+    batch_size: 40              # Optimal RTX A6000 : 8 patchs/centre par lot ; en 64^3 mettre 20
+    patch_size: [16, 64, 64]    # Pour passer en 64^3 : mettre [64, 64, 64], batch_size: 20 et strides isotropes ci-dessous
+    num_workers: 8
+    patches_per_epoch: 6000     # 150 lots x 40 patchs
+    val_patches_per_epoch: 1200 # 30 lots x 40 patchs (deterministe, 240 patchs/centre)
+    p_body: 0.90                # 90% centres dans le corps (pet > 0.2), 10% fond/air + bruit machine
+    body_threshold: 0.2
+    coord_stride: 4
+    in_memory: true             # true -> ~26 Go en RAM (~3s au demarrage) ; false -> mmap_mode='r'
+
+
+model:
+    in_channels: 1
+    out_channels: 1
+    spatial_dims: 3
+    hidden_channels: [32, 64, 128, 256]
+    kernel_sizes: [3, 3, 3, 3]
+    # Stride Z reduit sur les 2 premieres couches pour patch 16x64x64 (Z: 16->16->16->8 ; HW: 64->32->16->8)
+    # Pour patch 64x64x64, remplacer par : [[1, 1, 1], [2, 2, 2], [2, 2, 2], [2, 2, 2]]
+    strides: [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]]
+    num_res_blocks: 1
+    norm_type: batch            # Encodeur BatchNorm3d (preserve la signature scanner pour les classifieurs, comme le VAE)
+    decoder_norm_type: group    # Decodeur GroupNorm (stabilise la reconstruction en eval() et n'injecte pas de stats de lot)
+    num_groups: 8               # Utilise pour le decodeur GroupNorm
+    dropout: 0.0
+    use_res_block: true
+    learnable_interpolation: true
+    use_skip_gates: true
+    use_residual: false         # Prediction directe recommandee pour Approche 1 (eviter Delta -> 0 au warmup)
+    alpha_residual: 1.0
+
+# =============================================================================
+# Pipeline Unlearning (Dinsdale multi-echelles : Stage 1 Warmup conjoint -> Stage 2)
+# =============================================================================
+pipeline:
+    num_domains: 5
+    classifier_hidden_dim: 256  # Tete identique au VAE (Linear 256 -> LN -> SiLU -> Linear 256 -> LN -> SiLU -> 5)
+    use_shallow_pre_conv: true  # Mini-extracteur 2xConv3d+GroupNorm sur s0 pour capter PSF/bruit haute frequence
+    scale_weights: [2.0, 1.2, 1.0, 1.0]  # Plus de pression sur les skips superficielles (bruit/PSF)
+
+    warmup_epochs: 20           # 20 epochs x 150 lots = 3000 steps (rec_weight 0.1 -> 1.0, conjoint sans detach)
+    max_epochs: 150
+    clf_weight: 1.0
+    rec_weight: 1.0
+
+    beta_confusion: 0.5
+    beta_max: 2.0
+    k_conf_steps: 1
+
+    ssim_weight: 0.2            # Aligne sur le VAE pour ne pas ecraser la CE en Stage 1
+    stage2_lowfreq_weight: 1.0  # Preserve les niveaux SUV moyens (foie, rate, vessie, tumeurs)
+    stage2_l1_weight: 0.25      # Allege en Stage 2 pour ne pas bloquer l'unlearning des hautes frequences
+    lambda_composite: 0.1
+
+    lr_main: 1.0e-4
+    lr_dm: 5.0e-5
+    lr_dm_min_factor: 0.2
+    lr_conf: 1.0e-5
+    lr_conf_final: 1.0e-6
+    weight_decay: 1.0e-6
+    bn_recalib_batches: 25      # Recalibration exacte des running-stats BN sur 25 lots train avant val/checkpoint (~1s)
+    suv_global_log_max: 6.0
+
+# =============================================================================
+# Checkpoints & Trainer
+# =============================================================================
+model_checkpoint:
+    monitor: val/composite_score
+    filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-dm={val/domain_acc:.3f}"
+    every_n_epochs: 1
+    save_last: true
+    save_top_k: 5
+    mode: min
+    verbose: true
+    auto_insert_metric_name: false
+
+trainer:
+    precision: bf16-mixed
+    accelerator: gpu
+    devices: 1
+    log_every_n_steps: 1
+    min_epochs: 25
+    max_epochs: 150
+    check_val_every_n_epoch: 1
+    num_sanity_val_steps: 0

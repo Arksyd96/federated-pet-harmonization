@@ -2,75 +2,76 @@ SEED: 101
 WANDB_API_KEY: bdc8857f9d6f7010cff35bcdc0ae9413e05c75e1
 
 project_name: federated-pet
-dir_name: runs/unlearning-harmonization-vae-3d # runs/unlearning-harmonization-vae-3d
-name: Unlearning Harmonization with StyleVAE+AdaIN Conf 5cls 3D (16x64x64)
+dir_name: runs/vae-unlearning
+name: Unlearning VAE 3D — 64 Channels + Gaussian Dropout (manifest 35/35)
 
+# =============================================================================
+# Donnees (tracabilite complete via manifest.csv ; cache .npy float16 rapide)
+# =============================================================================
 datamodule:
+    use_cache: true             # true -> CachedUnlearningDataModule (.npy float16) ; false -> TorchIO .nii.gz
     root_dir: ./data/PET-EARL/
-    split_config: # ['a100', 'chb', 'curie', 'lacassagne', 'nantes', 'rennes']
-    - [60, 15]           
-    - [60, 15]
-    - [0, 0]           
-    - [60, 15]
-    - [60, 15]          
-    - [60, 15]
-    batch_size:         16
-    patch_size:         [16, 64, 64]
-    num_workers:        24
-    # queue_max_length:   8192 # For 2D
-    # samples_per_volume: 128
-    queue_max_length:   4096
-    samples_per_volume: 64
+    manifest_csv: ./data/manifest.csv
+    active_domains:
+        - a100
+        - chb
+        - lacassagne
+        - nantes
+        - rennes
+    batch_size: 40              # Multiple de 5 domaines -> 8 patchs/centre par lot (en 64^3 mettre 20)
+    patch_size: [16, 64, 64]    # Pour 64^3 : mettre [64, 64, 64], batch_size: 20 et strides isotropes ci-dessous
+    num_workers: 8
+    patches_per_epoch: 6000     # 150 lots x 40 patchs
+    val_patches_per_epoch: 1200 # 30 lots x 40 patchs (deterministe, 240 patchs/centre)
+    p_body: 0.90
+    body_threshold: 0.2
+    coord_stride: 4
+    in_memory: true
 
-vae:
-    input_shape:          [16, 64, 64]   # (H, W, D) pour FFTHighPassFilter
-    use_fft:              false          # (test sans fft pour vérifier l'isolation du signal)
-    fft_sigma:            7.5            # sigma du filtre gaussien passe-haut
-    in_channels:          1
-    out_channels:         1
-    hidden_channels:      [32, 64, 128, 256]
-    kernel_sizes:         [3, 3, 3, 3]
-    strides:              [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]]
-    latent_channels:      64             # Modifié : de 256 à 64
-    style_channels:       256
-    style_embedding_dim:  256      # aligné sur style_channels (pas d'upscaling)
-    num_residual_blocks:  1
-    spatial_dims:         3
-    normalization:
-    - batch                              # Modifié : de group à batch (pour l'encodeur)
-    - {}
-    activation:
-    - swish
-    - {}
-    dropout:              0.0
-    use_residual_block:   true
-    learnable_interpolation: true
-    attention_type:       none   
+# =============================================================================
+# Architecture DisentangledVAE 3D (version validee avec style dropout Gaussien)
+# =============================================================================
+model:
+    spatial_dims: 3
+    input_shape: [16, 64, 64]
+    in_channels: 1
+    hidden_channels: [32, 64, 128, 256]
+    kernel_sizes: [3, 3, 3, 3]
+    # Stride Z reduit sur les 2 premieres couches pour 16x64x64 ; pour 64^3 mettre [[1,1,1],[2,2,2],[2,2,2],[2,2,2]]
+    strides: [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]]
+    num_residual_blocks: 1
+    latent_channels: 64
+    style_channels: 256
+    use_fft: false
+    fft_sigma: 7.5
 
-
+# =============================================================================
+# Pipeline UnlearningVAE (Stage 1 Warmup -> Stage 2 Confusion + Style Dropout)
+# =============================================================================
 pipeline:
-    num_domains:           5
-    classifier_hidden_dim: 256
-    warmup_epochs:         40       
+    num_classes: 5
+    lr_vae: 1.0e-4
+    lr_clf: 1.0e-5
+    lr_classifiers_final: 1.0e-6
+    lr_unlearn: 5.0e-7
+    lr_unlearn_final: 1.0e-5
+    weight_decay: 1.0e-6
 
-    beta_confusion:        1.0      # poids confusion loss (désapprentissage z_content)
-    kld_weight:            5.0e-7   # Modifié : 1.0e-5 -> 5.0e-7
-    ssim_weight:           0.5      # poids de la loss SSIM dans la reconstruction
-    rec_weight:            1.0      
-    clf_weight:            1.0      
-    max_epochs:            150      
+    clf_weight: 1.0
+    kld_weight: 1.0e-6
+    rec_weight: 1.0
+    ssim_weight: 0.1
+    warmup_epochs: 40
+    max_epochs: 140
+    k_style_steps: 2
 
-    lr_vae:                1.0e-4   # LR reconstruction
-    lr_classifiers:        1.0e-5   # LR classifieurs (frein par rapport au VAE)
-    lr_classifiers_final:  1.0e-6   # LR classifieurs (plus faible : désapprentissage doux)
-    lr_unlearn:            1.0e-7   # LR confusion (plus faible : désapprentissage doux)
-    lr_unlearn_final:      5.0e-6
-    k_style_steps:         2        # nombre d'itérations de mise à jour du style par étape d'entraînement
+    cfg_drop_prob: 0.1          # 10% de dropout de style en Stage 2
+    cfg_drop_mode: gaussian     # "gaussian" ou "zero"
+    suv_global_log_max: 6.0
 
-    weight_decay:          1.0e-6
-    suv_global_log_max:    6.0
-
-
+# =============================================================================
+# Checkpoints & Trainer
+# =============================================================================
 model_checkpoint:
     monitor: val/composite_score
     filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-style={val/style_acc:.3f}-content={val/content_acc:.3f}"
@@ -82,19 +83,11 @@ model_checkpoint:
     auto_insert_metric_name: false
 
 trainer:
-    precision:           bf16-mixed
-    accelerator:         gpu
-    devices:             1
-    log_every_n_steps:   1
-    min_epochs:          20
-    max_epochs:          160
+    precision: bf16-mixed
+    accelerator: gpu
+    devices: 1
+    log_every_n_steps: 1
+    min_epochs: 45
+    max_epochs: 140
     check_val_every_n_epoch: 1
     num_sanity_val_steps: 0
-    limit_train_batches: 250
-    limit_val_batches:   50
-
-    # Non compatible avec optimisation manuelle (multi-optimiseurs)
-    # gradient_clip_val: 1.0
-    # gradient_clip_algorithm: "norm"
-
-    

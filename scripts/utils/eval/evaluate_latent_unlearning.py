@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from pet_harmonization.data import MultiDomainUnlearningDataModule
-from pet_harmonization.models.unlearning_vae import UnlearningVAE
+from pet_harmonization.models.vae_unlearning import UnlearningVAE
 from pet_harmonization.utils import set_seed
 
 
@@ -224,8 +224,8 @@ def main():
 
         # Renseigner les 2 checkpoints issus du MEME entrainement :
         "checkpoints": {
-            "stage1": "runs/sandbox-unlearn-vae/2026_10_23_162550/checkpoints/stage1_final_epoch=039-rec=0.1122-style=0.365-content=0.901.ckpt",
-            "stage2": "runs/sandbox-unlearn-vae/2026_10_23_162550/checkpoints/2-epoch=127-rec=0.0201-style=0.960-content=0.172.ckpt",
+            "stage1": "runs/vae-unlearning/2026_10_23_162550_gaussian/checkpoints/stage1_final_epoch=039-rec=0.1122-style=0.365-content=0.901.ckpt",
+            "stage2": "runs/vae-unlearning/2026_10_23_162550_gaussian/checkpoints/2-epoch=127-rec=0.0201-style=0.960-content=0.172.ckpt",
         },
 
         # Cohorte d'evaluation (300 patients = 50 par centre sur les 6 centres)

@@ -7,7 +7,7 @@ from tqdm import tqdm
 import torchio as tio
 
 from pet_harmonization.data import MultiDomainUnlearningDataModule
-from pet_harmonization.models.unlearning_vae import UnlearningVAE
+from pet_harmonization.models.vae_unlearning import UnlearningVAE
 from pet_harmonization.utils import set_seed
 
 
@@ -75,7 +75,7 @@ def main():
     # ── Configuration de l'extraction ──
     cfg = {
         'SEED': 101,
-        'ckpt_path': "runs/sandbox-unlearn-vae/2026_10_23_162550/checkpoints/2-epoch=127-rec=0.0201-style=0.960-content=0.172.ckpt",
+        'ckpt_path': "runs/vae-unlearning/2026_10_23_162550_gaussian/checkpoints/2-epoch=127-rec=0.0201-style=0.960-content=0.172.ckpt",
         'spatial_dims': 3,
         'suv_global_log_max': 6.0,
 

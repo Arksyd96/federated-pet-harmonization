@@ -1,366 +1,13 @@
-from typing import *
-
+import multiprocessing
 import os
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+
 import numpy as np
 import pandas as pd
 import torch
-import multiprocessing
-
-import torch
-import torch.nn as nn
-import torchvision.transforms as T
-from pytorch_lightning import LightningDataModule
-import nibabel as nib
-from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader
-from tqdm import tqdm
-
 import torchio as tio
-
-from monai.transforms import (
-    Compose,
-    LoadImaged,
-    EnsureChannelFirstd,
-    Orientationd,
-    Spacingd,
-    RandSpatialCropd,
-    RandFlipd,
-    RandRotate90d,
-    ToTensord,
-    MapTransform
-)
-from monai.data import CacheDataset, list_data_collate
-
-
-class IdentityDataset(torch.utils.data.Dataset):
-    def __init__(self, *data):
-        self.data = data
-
-    def __len__(self):
-        return self.data[-1].__len__()
-
-    def __getitem__(self, index):
-        return [d[index] for d in self.data]
-
-def normalize(input_data, norm="centered-norm"):
-    assert norm in [
-        "centered-norm",
-        "z-score",
-        "min-max",
-    ], "Invalid normalization method"
-
-    if norm == "centered-norm":
-        norm = lambda x: (2 * x - x.min() - x.max()) / (x.max() - x.min())
-    elif norm == "z-score":
-        norm = lambda x: (x - x.mean()) / x.std()
-    elif norm == "min-max":
-        norm = lambda x: (x - x.min()) / (x.max() - x.min())
-    return norm(input_data)
-
-
-class MIPDataset(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        root: str = None,
-        paths: List[str] = None, # Optional list of file paths to use instead of discovering from root
-        pattern: str = '_MIP',
-        cache_after_load: bool = True,
-        normalize: bool = True,
-        transform: Optional[Callable] = None,
-        resize: Optional[Tuple[int, int]] = None,
-        horizontal_flip: Optional[float] = None,
-        vertical_flip: Optional[float] = None,
-        random_crop_size: Optional[Tuple[int, int]] = None,
-        dtype: str = 'float32'
-    ):
-        super().__init__()
-        assert root is not None or paths is not None, "Either root directory or list of paths must be provided"
-        self.root = root
-        self.pattern = pattern.lower()
-        self.cache_after_load = cache_after_load
-        self.normalize = normalize
-        self.transform = T.Compose(
-            [
-                T.Resize(resize) if resize is not None else nn.Identity(),
-                (
-                    T.RandomHorizontalFlip(p=horizontal_flip)
-                    if horizontal_flip
-                    else nn.Identity()
-                ),
-                (
-                    T.RandomVerticalFlip(p=vertical_flip)
-                    if vertical_flip
-                    else nn.Identity()
-                ),
-                (
-                    T.RandomCrop(random_crop_size)
-                    if random_crop_size is not None
-                    else nn.Identity()
-                ),
-                T.ConvertImageDtype(getattr(torch, dtype)),
-            ]
-        ) if transform is None else transform
-        self.dtype = dtype
-        
-        # discover MIP files
-        self.paths = self._discover_mip_files(self.root, pattern=self.pattern) if paths is None else paths
-        if self.paths.__len__() == 0:
-            raise RuntimeError(f"No MIP files found under root: {root} (pattern='{pattern}')")
-
-        # cache for loaded images and per-image stats
-        self._images: Dict[int, np.ndarray] = {}
-        self._stats: Dict[int, Tuple[float, float]] = {}
-
-    # ---------------- discovery / I/O ----------------
-    @staticmethod
-    def _discover_mip_files(root: str, pattern: str) -> List[str]:
-        files = []
-        for subject in sorted(os.listdir(root)):
-            subject_dir = os.path.join(root, subject)
-            if not os.path.isdir(subject_dir):
-                continue
-            for name in sorted(os.listdir(subject_dir)):
-                low = name.lower()
-                if pattern in low and (low.endswith('.nii') or low.endswith('.nii.gz')):
-                    files.append(os.path.join(subject_dir, name))
-        return files
-
-    def _load_nifti_as_numpy(self, path: str) -> np.ndarray:
-        """Load a 2D NIfTI using nibabel and return float32 numpy array (H, 1, W) [Coronal MIP] => (H, W)."""
-        nii = nib.load(path)
-        arr = nii.get_fdata().squeeze()
-        arr = np.rot90(arr, k=1, axes=(0, 1))  # rotate the MIP to standard orientation (effect introduced by numpy z, y, x ordering)
-        if arr.ndim != 2:
-            raise RuntimeError(f"Expected 2D MIP image at {path}, got array shape {arr.shape}")
-        return arr.astype(getattr(np, self.dtype))
-
-    @staticmethod
-    def _compute_mean_std(arr: np.ndarray, eps: float = 1e-12) -> Tuple[float, float]:
-        mean, std = np.mean(arr), np.max([np.std(arr), eps])
-        assert mean is not None and std is not None
-        return mean, std
-
-    # ---------------- Dataset protocol ----------------
-    def __len__(self) -> int:
-        return self.paths.__len__()
-
-    def __getitem__(self, idx: int):
-        if idx < 0:
-            idx = self.paths.__len__() + idx
-        if idx < 0 or idx >= self.paths.__len__():
-            raise IndexError(idx)
-
-        # load or get from cache
-        if idx in self._images:
-            arr = self._images[idx]
-        else:
-            arr = self._load_nifti_as_numpy(self.paths[idx])
-            if self.cache_after_load:
-                self._images[idx] = arr
-
-        # compute mean/std if needed and cache
-        if idx in self._stats:
-            mean, std = self._stats[idx]
-        else:
-            mean, std = self._compute_mean_std(arr)
-            self._stats[idx] = (mean, std)
-
-        # normalize (z-score per-image)
-        if self.normalize:
-            arr_norm = (arr - mean) / std
-        else:
-            arr_norm = arr
-
-        # convert to tensor (1, H, W)
-        tensor = torch.from_numpy(arr_norm).unsqueeze(0)
-
-        if self.transform:
-            tensor = self.transform(tensor)
-
-        sample = {
-            'image': tensor,            # torch.FloatTensor shape (1, H, W)
-            'mean': float(mean),        # float, used to denormalize
-            'std': float(std),          # float
-            'path': self.paths[idx],
-        }
-        return sample
-
-
-class MIPDataModule(LightningDataModule):
-    def __init__(
-        self,
-        root: str,
-        pattern: str = '_MIP',
-        train_ratio: float = 0.8,
-        batch_size: int = 16,
-        num_workers: int = 4,
-        shuffle: bool = True,
-        verbose: bool = True,
-        **dataset_kwargs,
-    ):
-        super().__init__()
-        self.root = root
-        self.pattern = pattern.lower()
-        self.train_ratio = train_ratio
-        self.batch_size = batch_size
-        self.num_workers = num_workers
-        self.shuffle = shuffle
-        self.verbose = verbose
-        self.dataset_kwargs = dataset_kwargs
-
-        self.train_dataset: Optional[MIPDataset] = None
-        self.val_dataset: Optional[MIPDataset] = None
-
-    def setup(self, stage: Optional[str] = None):
-        paths = MIPDataset._discover_mip_files(self.root, pattern=self.pattern)
-        train_paths, val_paths = train_test_split(
-            paths,
-            train_size=self.train_ratio,
-            shuffle=self.shuffle
-        )
-
-        self.train_dataset = MIPDataset(paths=train_paths, **self.dataset_kwargs)
-        self.val_dataset = MIPDataset(paths=val_paths, **self.dataset_kwargs)
-
-        if self.verbose:
-            print(f"Discovered {paths.__len__()} MIP files under {self.root} with pattern '{self.pattern}'")
-            print(f"  Training samples: {self.train_dataset.__len__()}")
-            print(f"  Validation samples: {self.val_dataset.__len__()}")
-
-    def train_dataloader(self):
-        return torch.utils.data.DataLoader(
-            self.train_dataset,
-            batch_size=self.batch_size,
-            shuffle=self.shuffle,
-            num_workers=self.num_workers,
-            pin_memory=True,
-            persistent_workers=True if self.num_workers > 0 else False
-        )
-    
-    def val_dataloader(self):
-        return torch.utils.data.DataLoader(
-            self.val_dataset,
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=True,
-            persistent_workers=True if self.num_workers > 0 else False
-        )
-
-
-class JointZScoreNormalize(MapTransform):
-    """
-    Calcule Mean/Std sur l'image 'source_key' uniquement (en ignorant les zéros si demandé).
-    Applique (X - mean) / std sur TOUTES les images (source et target).
-    Sauvegarde mean et std dans le dictionnaire pour la reconstruction.
-    """
-    def __init__(self, keys, source_key="source", ignore_zeros=True, eps=1e-8, allow_missing_keys=False):
-        super().__init__(keys, allow_missing_keys)
-        self.source_key = source_key
-        self.ignore_zeros = ignore_zeros
-        self.eps = eps
-
-    def __call__(self, data):
-        d = dict(data)
-        
-        # 1. Récupération de l'image source
-        img = d[self.source_key] # Ceci est un Tensor ou un Numpy array
-        
-        # 2. Calcul des stats sur la SOURCE uniquement
-        if self.ignore_zeros:
-            # Masque pour ne pas prendre en compte le fond noir infini dans la moyenne
-            # Cela évite d'avoir une moyenne proche de 0 et un std énorme
-            mask = img > 0
-            if mask.sum() > 0:
-                mean = img[mask].mean().item()
-                std = img[mask].std().item()
-            else:
-                # Fallback si l'image est vide (rare)
-                mean = 0.0
-                std = 1.0
-        else:
-            mean = img.mean().item()
-            std = img.std().item()
-            
-        # Sécurité
-        std = max(std, self.eps)
-
-        # 3. Sauvegarde des métadonnées (Important pour votre reconstruction !)
-        # On les stocke sous forme de float simple pour l'instant
-        d["norm_mean"] = np.array([mean], dtype=np.float32)
-        d["norm_std"] = np.array([std], dtype=np.float32)
-
-        # 4. Application de la normalisation (Même mu/sigma pour tout le monde)
-        for key in self.key_iterator(d):
-            d[key] = (d[key] - mean) / std
-
-        return d
-    
-
-def robust_patch_normalization(src: torch.Tensor, tgt: torch.Tensor, percentiles=(0.1, 99.9), clone=True):
-    src_out, tgt_out = src, tgt
-    if clone:
-        src_out = src.clone()
-        tgt_out = tgt.clone()
-    
-    batch_size = src_out.shape[0]
-    norm_factors = torch.zeros((batch_size, 2), device=src.device)  # min, max per patch
-
-    for idx in range(batch_size):
-        src_patch = src_out[idx]
-        tgt_patch = tgt_out[idx]
-        
-        # Aplatir pour calculer les percentiles
-        src_flat = src_patch.view(-1)
-        
-        # Calcul des seuils (quantile attend une entrée float)
-        # Note: quantile sur GPU est rapide
-        p_min = torch.quantile(src_flat, percentiles[0] / 100.0)
-        p_max = torch.quantile(src_flat, percentiles[1] / 100.0)
-        
-        if (p_max - p_min) < 1e-6:
-            continue
-
-        src_patch = src_patch.clip(min=p_min, max=p_max)
-        tgt_patch = tgt_patch.clip(min=p_min, max=p_max)
-            
-        src_patch = 2 * (src_patch - p_min) / (p_max - p_min) - 1
-        tgt_patch = 2 * (tgt_patch - p_min) / (p_max - p_min) - 1
-
-        norm_factors[idx, 0] = p_min
-        norm_factors[idx, 1] = p_max
-        
-        src_out[idx] = src_patch
-        tgt_out[idx] = tgt_patch
-        
-    return src_out, tgt_out, norm_factors
-
-
-def robust_patch_denormalization(src: torch.Tensor, tgt: torch.Tensor, norm_factors: torch.Tensor, clone=True):
-    src_out, tgt_out = src, tgt
-    if clone:
-        src_out = src.clone()
-        tgt_out = tgt.clone()
-        
-    batch_size = src_out.shape[0]
-    
-    for idx in range(batch_size):
-        p_min = norm_factors[idx, 0]
-        p_max = norm_factors[idx, 1]
-        
-        if (p_max - p_min) < 1e-6:
-            continue
-            
-        src_patch = src_out[idx]
-        tgt_patch = tgt_out[idx]
-        
-        src_patch = (src_patch + 1) * (p_max - p_min) / 2 + p_min
-        tgt_patch = (tgt_patch + 1) * (p_max - p_min) / 2 + p_min
-        
-        src_out[idx] = src_patch
-        tgt_out[idx] = tgt_patch
-        
-    return src_out, tgt_out
+from pytorch_lightning import LightningDataModule
+from torch.utils.data import DataLoader
 
 
 class Float32Lambda:
@@ -454,363 +101,6 @@ class CropToVOI(tio.Transform):
         
         return cropped_subject
 
-# # # --- LE LIGHTNING DATA MODULE ---
-# class PETTranslationDataModule(LightningDataModule):
-#     def __init__(
-#         self, 
-#         root_dir: str, 
-#         batch_size: int = 4, 
-#         train_ratio: float = 0.8,
-#         patch_size: tuple = (64, 64, 64),
-#         num_workers: int = 8,             # Augmentez si vous avez bcp de coeurs
-#         queue_max_length: int = 600,      
-#         samples_per_volume: int = 4, # On tire 4 patches par patient
-#     ):
-#         super().__init__()
-#         self.root_dir = root_dir
-#         self.batch_size = batch_size
-#         self.train_ratio = train_ratio
-#         self.patch_size = patch_size
-#         self.num_workers = num_workers
-#         self.queue_max_length = queue_max_length
-#         self.samples_per_volume = samples_per_volume
-
-#     def get_pt_earl_files(self, files: List[str]) -> List[Dict[str, str]]:
-#         #  --- Adaptez ces filtres à vos noms de fichiers exacts ---
-#         files = [f for f in files if f.endswith('.nii') or f.endswith('.nii.gz')]
-#         pt_files = [f for f in files if f.startswith('PET') and 'MIP' not in f]
-#         earl_files = [f for f in files if f.startswith('EARL') and 'MIP' not in f]
-#         sampling_files = [f for f in files if f.startswith('body') and (f.endswith('.nii') or f.endswith('.nii.gz'))]
-#         return pt_files[0], earl_files[0], sampling_files[0]
-
-#     def setup(self, stage=None):
-#         # --- Listing des fichiers ---
-#         all_subjects = sorted([d for d in os.listdir(self.root_dir) if os.path.isdir(os.path.join(self.root_dir, d))])
-        
-#         tio_subjects = list()
-#         for subj_name in all_subjects:
-#             subj_path = os.path.join(self.root_dir, subj_name)
-#             files = os.listdir(subj_path)
-#             pt_file, earl_file, sampling_file = self.get_pt_earl_files(files)
-            
-#             if pt_file and earl_file:
-#                 subject = tio.Subject(
-#                     source=tio.Image(os.path.join(subj_path, pt_file), type=tio.INTENSITY),
-#                     target=tio.Image(os.path.join(subj_path, earl_file), type=tio.INTENSITY),
-#                     sampling_map=tio.Image(os.path.join(subj_path, sampling_file), type=tio.LABEL), # Utilisé pour le sampling
-#                     subject_id=subj_name
-#                 )
-
-#                 tio_subjects.append(subject)
-        
-#         # --- Split train/val ---
-#         np.random.shuffle(tio_subjects) # Mélange avant split
-#         split_idx = self.train_ratio
-#         if isinstance(self.train_ratio, float) and 0.0 <= self.train_ratio <= 1.0:
-#             split_idx = int(len(tio_subjects) * self.train_ratio)
-#         self.train_subjects, self.val_subjects = tio_subjects[:split_idx], tio_subjects[split_idx:]
-
-#         # just for the record (in case needed)
-#         self.train_subj_paths, self.val_subj_paths = all_subjects[:split_idx], all_subjects[split_idx:]
-        
-#         print(f"[TorchIO] {len(self.train_subjects)} Train, {len(self.val_subjects)} Val.")
-
-#         # --- Pipelines de Transformation ---        
-#         self.transform = tio.Compose([
-#             # Float32Lambda(),
-#             tio.ToCanonical(),
-#             tio.RandomFlip(axes=(0, 1, 2), p=0.5)
-#         ])
-
-#     def train_dataloader(self):
-#         if self.train_subjects.__len__() > 0:
-#             train_dataset = tio.SubjectsDataset(self.train_subjects, transform=self.transform)
-#             # sampler = tio.data.UniformSampler(self.patch_size)
-#             sampler = tio.LabelSampler(
-#                 patch_size=self.patch_size,
-#                 label_name='sampling_map',
-#                 label_probabilities={
-#                     0: 0.05,  # 5% de chance de prendre un patch centré sur l'air (pour la robustesse)
-#                     1: 0.95   # 95% de chance de prendre un patch centré sur le patient
-#                 }
-#             )
-
-#             patches_queue = tio.Queue(
-#                 subjects_dataset=train_dataset,
-#                 max_length=self.queue_max_length,
-#                 samples_per_volume=self.samples_per_volume,
-#                 sampler=sampler,
-#                 num_workers=self.num_workers,
-#                 shuffle_subjects=True,
-#                 shuffle_patches=True
-#             )
-
-#             return tio.SubjectsLoader(
-#                 patches_queue,
-#                 batch_size=self.batch_size,
-#                 num_workers=0,
-#                 pin_memory=True
-#             )
-        
-#         return None
-
-#     def val_dataloader(self):
-#         if self.val_subjects.__len__() > 0:
-#             val_dataset = tio.SubjectsDataset(self.val_subjects, transform=self.transform)
-#             sampler = tio.LabelSampler(
-#                 patch_size=self.patch_size,
-#                 label_name='sampling_map',
-#                 label_probabilities={
-#                     0: 0.05,  # 5% de chance de prendre un patch centré sur l'air (pour la robustesse)
-#                     1: 0.95   # 95% de chance de prendre un patch centré sur le patient
-#                 }
-#             )
-
-#             patches_queue = tio.Queue(
-#                 subjects_dataset=val_dataset,
-#                 max_length=300,
-#                 samples_per_volume=32,
-#                 sampler=sampler,
-#                 num_workers=4,
-#                 shuffle_subjects=False,
-#                 shuffle_patches=False
-#             )
-            
-#             return tio.SubjectsLoader(
-#                 patches_queue,
-#                 batch_size=self.batch_size,
-#                 num_workers=0,
-#                 pin_memory=True
-#             )
-        
-#         return None
-    
-#     def test_dataloader(self):
-#         if self.val_subjects.__len__() > 0:
-#             val_dataset = tio.SubjectsDataset(self.val_subjects, transform=tio.Compose([Float32Lambda(), tio.ToCanonical()]))
-#             return tio.SubjectsLoader(
-#                 val_dataset,
-#                 batch_size=1,
-#                 num_workers=multiprocessing.cpu_count() - 1,
-#                 pin_memory=True,
-#                 shuffle=False
-#             )
-
-
-class BasePETDataModule(LightningDataModule):
-    def __init__(
-        self, 
-        root_dir: str, 
-        batch_size: int = 4, 
-        train_ratio: float = 0.8,
-        patch_size: Tuple[int, int, int] = (64, 64, 64),
-        num_workers: int = 8,             
-        queue_max_length: int = 600,      
-        samples_per_volume: int = 4, 
-        voi_filename: Optional[str] = None, # Nom du fichier de la VOI (ex: 'voi.nii.gz') ou None si pas de VOI
-    ):
-        super().__init__()
-        # Sauvegarde des hyperparamètres pour PyTorch Lightning
-        self.save_hyperparameters()
-        
-        self.root_dir = root_dir
-        self.batch_size = batch_size
-        self.train_ratio = train_ratio
-        self.patch_size = patch_size
-        self.num_workers = num_workers
-        self.queue_max_length = queue_max_length
-        self.samples_per_volume = samples_per_volume
-        
-        self.train_subjects: List[tio.Subject] = []
-        self.val_subjects: List[tio.Subject] = []
-        self.transform: Optional[tio.Compose] = None
-        self.voi_filename = voi_filename
-
-    def get_pt_earl_files(self, files: List[str]) -> Dict[str, Optional[str]]:
-        raise NotImplementedError("La méthode get_pt_earl_files doit être implémentée par les sous-classes.")
-
-    def setup(self, stage: Optional[str] = None):
-        # --- Listing des fichiers ---
-        all_subjects = sorted([d for d in os.listdir(self.root_dir) if os.path.isdir(os.path.join(self.root_dir, d))])
-        
-        tio_subjects = list()
-        for subj_name in all_subjects:
-            subj_path = os.path.join(self.root_dir, subj_name)
-            files = os.listdir(subj_path)
-            self.file_paths = self.get_pt_earl_files(files)
-            
-            # Vérification minimale (doit au moins avoir le PET source)
-            if not self.file_paths.get('source'):
-                print(f"Avertissement: Sujet {subj_name} ignoré (PET source manquant).")
-                continue
-            
-            # Création de l'objet tio.Subject
-            subject_dict = {
-                'source': tio.Image(os.path.join(subj_path, self.file_paths['source']), type=tio.INTENSITY),
-                'sampling_map': tio.Image(os.path.join(subj_path, self.file_paths['sampling_map']), type=tio.LABEL),
-                'subject_id': subj_name
-            }
-            
-            if self.voi_filename:
-                matched_voi = next(f for f in files if f == self.voi_filename or f == f"{self.voi_filename}.nii.gz")
-                if matched_voi:
-                    subject_dict["voi"] = tio.Image(os.path.join(subj_path, matched_voi), type=tio.LABEL)
-                else:
-                    print(f"[{subj_name}] Masque VOI '{self.voi_filename}' introuvable.")
-            
-            # Ajout des cibles (targets)
-            for key, file_name in self.file_paths.items():
-                if key.startswith('target') and file_name:
-                    subject_dict[key] = tio.Image(os.path.join(subj_path, file_name), type=tio.INTENSITY)
-            
-            # Création du sujet TorchIO
-            subject = tio.Subject(**subject_dict)
-            tio_subjects.append(subject)
-        
-        # --- Split train/val ---
-        np.random.shuffle(tio_subjects) # Mélange avant split
-        
-        split_idx = self.train_ratio
-        if isinstance(self.train_ratio, float) and 0.0 <= self.train_ratio <= 1.0:
-            split_idx = int(len(tio_subjects) * self.train_ratio)
-            
-        self.train_subjects, self.val_subjects = tio_subjects[:split_idx], tio_subjects[split_idx:]
-        
-        print(f"[TorchIO] {len(self.train_subjects)} Train, {len(self.val_subjects)} Val.")
-
-        # --- Pipelines de Transformation ---        
-        self.transform = tio.Compose([
-            Float32Lambda(), # Assure la conversion en float32
-            tio.ToCanonical(),
-            tio.RandomFlip(axes=(0, 1, 2), p=0.5)
-        ])
-
-    def _create_dataloader(
-        self, subjects: List[tio.Subject], shuffle_subjects: bool, shuffle_patches: bool, is_validation: bool = False):
-        """Méthode utilitaire pour créer les DataLoaders (train et val)"""
-        if not subjects:
-            return None
-        
-        dataset = tio.SubjectsDataset(subjects, transform=self.transform)
-        
-        # Le sampler reste le même pour les deux versions
-        sampler = tio.LabelSampler(
-            patch_size=self.patch_size,
-            label_name='sampling_map',
-            label_probabilities={
-                0: 0.05,  # 5% de chance de prendre un patch centré sur l'air
-                1: 0.95   # 95% de chance de prendre un patch centré sur le patient
-            }
-        )
-        
-        # Paramètres spécifiques à la validation
-        max_length = 1000 if is_validation else self.queue_max_length
-        samples_per_volume = 32 if is_validation else self.samples_per_volume
-        num_workers = 4 if is_validation else self.num_workers
-        
-        patches_queue = tio.Queue(
-            subjects_dataset=dataset,
-            max_length=max_length,
-            samples_per_volume=samples_per_volume,
-            sampler=sampler,
-            num_workers=num_workers,
-            shuffle_subjects=shuffle_subjects,
-            shuffle_patches=shuffle_patches
-        )
-
-        # TorchIO recommande num_workers=0 pour le SubjectsLoader si la Queue est utilisée
-        return tio.SubjectsLoader(
-            patches_queue,
-            batch_size=self.batch_size,
-            num_workers=0,
-            pin_memory=True
-        )
-
-    def train_dataloader(self):
-        return self._create_dataloader(self.train_subjects, shuffle_subjects=True, shuffle_patches=True, is_validation=False)
-
-    def val_dataloader(self):
-        return self._create_dataloader(self.val_subjects, shuffle_subjects=False, shuffle_patches=False, is_validation=True)
-    
-    def test_dataloader(self):
-        if self.val_subjects:
-            # Pour le test, on charge le volume entier (batch_size=1)
-            test_dataset = tio.SubjectsDataset(self.val_subjects, transform=tio.Compose([Float32Lambda(), tio.ToCanonical()]))
-            return tio.SubjectsLoader(
-                test_dataset,
-                batch_size=1,
-                num_workers=multiprocessing.cpu_count() - 1,
-                pin_memory=True,
-                shuffle=False
-            )
-        return None
-    
-    def voi_dataloader(self, min_voi_crop_shape):
-        if not self.voi_filename:
-            raise ValueError("Impossible d'appeler voi_dataloader sans avoir défini 'voi_filename' à l'initialisation.")
-            
-        if self.val_subjects:
-            # Construction de la pipeline de transformation dédiée à la VOI (Pas de data augmentation !)
-            voi_transform = tio.Compose([
-                Float32Lambda(), 
-                tio.ToCanonical(),
-                CropToVOI(min_shape=min_voi_crop_shape) 
-            ])
-            
-            voi_dataset = tio.SubjectsDataset(self.val_subjects, transform=voi_transform)
-            
-            return tio.SubjectsLoader(
-                voi_dataset, 
-                batch_size=1, 
-                num_workers=multiprocessing.cpu_count() // 2, 
-                pin_memory=True, 
-                shuffle=False
-            )
-        return None  
-    
-    
-class SingleTargetPETDataModule(BasePETDataModule):
-    def get_pt_earl_files(self, files: List[str]) -> Dict[str, Optional[str]]:
-        """
-        Filtre pour 1 PET, 1 EARL (target_1), 1 Mask (sampling_map).
-        """
-        # --- Adaptez ces filtres à vos noms de fichiers exacts ---
-        nii_files = [f for f in files if f.endswith('.nii') or f.endswith('.nii.gz')]
-        
-        pt_files = [f for f in nii_files if f.startswith('PET') and 'MIP' not in f]
-        earl_files = [f for f in nii_files if f.startswith('EARL') and 'MIP' not in f]
-        sampling_files = [f for f in nii_files if f.startswith('body') and (f.endswith('.nii') or f.endswith('.nii.gz'))]
-        
-        # La cible unique est nommée 'target_1' pour la cohérence avec la classe mère
-        return {
-            'source': pt_files[0] if pt_files else None,
-            'target': earl_files[0] if earl_files else None,
-            'sampling_map': sampling_files[0] if sampling_files else None,
-        }
-
-class MultiTargetPETDataModule(BasePETDataModule):
-    def get_pt_earl_files(self, files: List[str]) -> Dict[str, Optional[str]]:
-        """
-        Filtre pour 1 PET, 2 EARL (target_1=EARL1, target_2=EARL2), 1 Mask.
-        """
-        # --- Adaptez ces filtres à vos noms de fichiers exacts ---
-        nii_files = [f for f in files if f.endswith('.nii') or f.endswith('.nii.gz')]
-        
-        pt_files = [f for f in nii_files if f.startswith('PET') and 'MIP' not in f]
-        sampling_files = [f for f in nii_files if f.startswith('body') and (f.endswith('.nii') or f.endswith('.nii.gz'))]
-        
-        # Filtres spécifiques pour EARL1 et EARL2
-        earl1_files = [f for f in nii_files if 'EARL1' in f and 'MIP' not in f]
-        earl2_files = [f for f in nii_files if 'EARL2' in f and 'MIP' not in f]
-        
-        # Si un fichier est manquant, on utilise None comme demandé
-        return {
-            'source': pt_files[0] if pt_files else None,
-            'target_1': earl1_files[0] if earl1_files else None, # EARL 1
-            'target_2': earl2_files[0] if earl2_files else None, # EARL 2
-            'sampling_map': sampling_files[0] if sampling_files else None,
-        }
-
 
 class MultiDomainUnlearningDataModule(LightningDataModule):
     def __init__(
@@ -827,6 +117,7 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         manifest_csv: Optional[str] = None,
         active_domains: Optional[List[str]] = None,
         eval_splits: Union[str, Sequence[str]] = ("test",),
+        max_val_per_domain: Optional[int] = None,
     ):
         super().__init__()
         self.root_dir = root_dir
@@ -841,10 +132,12 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         self.manifest_csv = manifest_csv
         self.active_domains = list(active_domains) if active_domains is not None else None
         self.eval_splits = [eval_splits] if isinstance(eval_splits, str) else list(eval_splits)
+        self.max_val_per_domain = max_val_per_domain
         
         self.domain_to_id = {}
         self.train_subjects = []
         self.val_subjects = []
+        self.test_subjects = []
 
     def get_pet_body_files(self, files: List[str]):
         """Filtre les fichiers PET et body mask selon la nomenclature os."""
@@ -913,6 +206,8 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
 
         self.train_subjects = []
         self.val_subjects = []
+        self.test_subjects = []
+        val_by_domain = []
         rng = np.random.RandomState(self.seed)
 
         for domain_name in domain_names:
@@ -923,16 +218,32 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
             train_names = sub_df[sub_df["split"] == "train"]["subject_id"].tolist()
             eval_names = sub_df[sub_df["split"].isin(self.eval_splits)]["subject_id"].tolist()
 
+            train_subjs = self._create_tio_subjects(train_names, domain_path, domain_name, domain_id)
+            eval_subjs = self._create_tio_subjects(eval_names, domain_path, domain_name, domain_id)
+
+            self.train_subjects.extend(train_subjs)
+            self.test_subjects.extend(eval_subjs)
+
+            # Équilibrage optionnel de la validation (évite la domination d'un centre comme chb sur val/domain_acc)
+            val_subjs = list(eval_subjs)
+            rng.shuffle(val_subjs)
+            if self.max_val_per_domain is not None:
+                val_subjs = val_subjs[: self.max_val_per_domain]
+            val_by_domain.append(val_subjs)
+
             print(
                 f"Domaine {domain_name:12} -> ID: {domain_id}, "
-                f"Train: {len(train_names):3d}, Eval({','.join(self.eval_splits)}): {len(eval_names):3d}"
+                f"Train: {len(train_subjs):3d}, Val: {len(val_subjs):3d}, Eval({','.join(self.eval_splits)}): {len(eval_subjs):3d}"
             )
 
-            self.train_subjects.extend(self._create_tio_subjects(train_names, domain_path, domain_name, domain_id))
-            self.val_subjects.extend(self._create_tio_subjects(eval_names, domain_path, domain_name, domain_id))
+        # Entrelacement round-robin par domaine pour garantir une balance exacte même avec limit_val_batches
+        max_len = max((len(v) for v in val_by_domain), default=0)
+        for k in range(max_len):
+            for dom_list in val_by_domain:
+                if k < len(dom_list):
+                    self.val_subjects.append(dom_list[k])
 
         rng.shuffle(self.train_subjects)
-        rng.shuffle(self.val_subjects)
 
     def setup(self, stage=None):
         if not os.path.exists(self.root_dir):
@@ -941,10 +252,12 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         if self.manifest_csv is not None:
             self._setup_from_manifest()
             print(f"\n[TorchIO] Total Global (Manifest) : {len(self.train_subjects)} Train, {len(self.val_subjects)} Val/Test.")
-            self.transform = tio.Compose([
+            self.train_transform = tio.Compose([
                 Float32Lambda(),
                 tio.RandomFlip(axes=(0, 1, 2), p=0.5),
             ])
+            self.val_transform = tio.Compose([Float32Lambda()])
+            self.transform = self.train_transform
             return
 
         all_domain_names = sorted([d for d in os.listdir(self.root_dir) if os.path.isdir(os.path.join(self.root_dir, d))])
@@ -1025,20 +338,24 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         # Mélange global final des listes de sujets
         rng.shuffle(self.train_subjects)
         rng.shuffle(self.val_subjects)
+        self.test_subjects = list(self.val_subjects)
             
         print(f"\n[TorchIO] Total Global : {len(self.train_subjects)} Train, {len(self.val_subjects)} Val (Test set).")
         
-        self.transform = tio.Compose([
+        self.train_transform = tio.Compose([
             Float32Lambda(),
-            # tio.ToCanonical(),
+            # tio.ToCanonical(),  # Déjà en RAS sur les centres d'entraînement
             tio.RandomFlip(axes=(0, 1, 2), p=0.5),
         ])
+        self.val_transform = tio.Compose([Float32Lambda()])
+        self.transform = self.train_transform
 
     def _create_dataloader(self, subjects: List[tio.Subject], shuffle_subjects: bool, shuffle_patches: bool, is_validation: bool = False):
         if not subjects:
             return None
         
-        dataset = tio.SubjectsDataset(subjects, transform=self.transform)
+        active_transform = self.val_transform if is_validation else self.train_transform
+        dataset = tio.SubjectsDataset(subjects, transform=active_transform)
         
         sampler = tio.LabelSampler(
             patch_size=self.patch_size,
@@ -1074,11 +391,12 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         return self._create_dataloader(self.train_subjects, shuffle_subjects=True, shuffle_patches=True, is_validation=False)
 
     def val_dataloader(self):
-        return self._create_dataloader(self.val_subjects, shuffle_subjects=False, shuffle_patches=False, is_validation=True)
+        return self._create_dataloader(self.val_subjects, shuffle_subjects=False, shuffle_patches=True, is_validation=True)
     
     def test_dataloader(self):
-        if self.val_subjects:
-            test_dataset = tio.SubjectsDataset(self.val_subjects, transform=tio.Compose([Float32Lambda(), tio.ToCanonical()]))
+        subjects = self.test_subjects if self.test_subjects else self.val_subjects
+        if subjects:
+            test_dataset = tio.SubjectsDataset(subjects, transform=tio.Compose([Float32Lambda(), tio.ToCanonical()]))
             return tio.SubjectsLoader(
                 test_dataset, 
                 batch_size=1, 
@@ -1092,15 +410,16 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         if not self.voi_filename:
             raise ValueError("Impossible d'appeler voi_dataloader sans avoir défini 'voi_filename' à l'initialisation.")
             
-        if self.val_subjects:
+        subjects = self.test_subjects if self.test_subjects else self.val_subjects
+        if subjects:
             # Construction de la pipeline de transformation dédiée à la VOI (Pas de data augmentation !)
             voi_transform = tio.Compose([
                 Float32Lambda(), 
                 tio.ToCanonical(),
-                CropToVOI() # Application de notre cropper intelligent
+                CropToVOI(min_shape=self.patch_size) # Application de notre cropper intelligent
             ])
             
-            voi_dataset = tio.SubjectsDataset(self.val_subjects, transform=voi_transform)
+            voi_dataset = tio.SubjectsDataset(subjects, transform=voi_transform)
             
             return tio.SubjectsLoader(
                 voi_dataset, 
@@ -1112,263 +431,291 @@ class MultiDomainUnlearningDataModule(LightningDataModule):
         return None     
     
 
-class InMemoryVolumeDataset(torch.utils.data.Dataset):
+class CachedPatchDataset(torch.utils.data.Dataset):
+    """
+    Dataset rapide sur cache .npy (float16) en RAM ou mmap.
+    - Tire les patchs par domaine en round-robin (equilibre exact par centre dans chaque mini-lot).
+    - Calcule les coordonnees corps (pet > body_threshold) une seule fois a l'initialisation (0 fichier extra).
+    - Garde une part (1 - p_body) de tirages libres dans la boite avec marge d'air (fond noir + bruit machine).
+    - Flip 3D natif PyTorch en train uniquement ; validation 100% deterministe.
+    """
+
     def __init__(
         self,
-        subjects: List[dict],          
+        entries_by_domain: List[List[dict]],
         patch_size: Tuple[int, int, int],
+        num_samples: int,
         augment: bool = False,
-        label_prob_body: float = 0.95,  # probabilité de cropper dans le corps
+        p_body: float = 0.90,
+        coord_stride: int = 4,
+        seed: int = 42,
     ):
-        self._subjects       = subjects
-        self.patch_size      = patch_size
-        self.augment         = augment
-        self.label_prob_body = label_prob_body
-
-        self._flip = tio.RandomFlip(axes=(0, 1, 2), p=0.5) if augment else None
+        self.entries_by_domain = entries_by_domain
+        self.num_domains = len(entries_by_domain)
+        self.patch_size = tuple(int(p) for p in patch_size)
+        self.num_samples = int(num_samples)
+        self.augment = augment
+        self.p_body = float(p_body)
+        self.jitter = max(1, coord_stride // 2)
+        self.seed = int(seed)
 
     def __len__(self) -> int:
-        return len(self._subjects)
+        return self.num_samples
 
-    def _random_label_crop(self, source: torch.Tensor, body: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        _, D, H, W = source.shape
-        pd, ph, pw = self.patch_size
+    def _extract_patch(self, entry: dict, rng: Optional[np.random.RandomState]) -> torch.Tensor:
+        vol = entry["volume"]  # np.ndarray (X, Y, Z), float16
+        sx, sy, sz = vol.shape
+        px, py, pz = self.patch_size
 
-        # Candidats de départ valides (le patch doit tenir dans le volume)
-        d_max = max(D - pd, 0)
-        h_max = max(H - ph, 0)
-        w_max = max(W - pw, 0)
+        # Securite si le volume recadre est plus petit que patch_size sur un axe
+        pad_x = max(0, px - sx)
+        pad_y = max(0, py - sy)
+        pad_z = max(0, pz - sz)
+        if pad_x > 0 or pad_y > 0 or pad_z > 0:
+            vol = np.pad(vol, ((0, pad_x), (0, pad_y), (0, pad_z)), mode="constant", constant_values=0.0)
+            sx, sy, sz = vol.shape
 
-        # Avec probabilité label_prob_body, on centre le crop dans le corps
-        if torch.rand(1).item() < self.label_prob_body:
-            coords = torch.nonzero(body[0], as_tuple=False)  # (N, 3)
-            if len(coords) > 0:
-                idx = torch.randint(len(coords), (1,)).item()
-                cd, ch, cw = coords[idx].tolist()
-                # Centrer le patch sur ce voxel, clampé dans les bornes
-                d0 = int(np.clip(cd - pd // 2, 0, d_max))
-                h0 = int(np.clip(ch - ph // 2, 0, h_max))
-                w0 = int(np.clip(cw - pw // 2, 0, w_max))
+        mx, my, mz = sx - px, sy - py, sz - pz
+        coords = entry["coords"]
+
+        u = float(rng.rand()) if rng is not None else float(torch.rand(1).item())
+        if u < self.p_body and len(coords) > 0:
+            if rng is not None:
+                c_idx = int(rng.randint(0, len(coords)))
+                jx = int(rng.randint(-self.jitter, self.jitter + 1))
+                jy = int(rng.randint(-self.jitter, self.jitter + 1))
+                jz = int(rng.randint(-self.jitter, self.jitter + 1))
             else:
-                d0 = torch.randint(0, d_max + 1, (1,)).item()
-                h0 = torch.randint(0, h_max + 1, (1,)).item()
-                w0 = torch.randint(0, w_max + 1, (1,)).item()
+                c_idx = int(torch.randint(0, len(coords), (1,)).item())
+                j = torch.randint(-self.jitter, self.jitter + 1, (3,)).tolist()
+                jx, jy, jz = j[0], j[1], j[2]
+            cx, cy, cz = int(coords[c_idx, 0]) + jx, int(coords[c_idx, 1]) + jy, int(coords[c_idx, 2]) + jz
+            x0 = min(max(cx - px // 2, 0), mx)
+            y0 = min(max(cy - py // 2, 0), my)
+            z0 = min(max(cz - pz // 2, 0), mz)
         else:
-            d0 = torch.randint(0, d_max + 1, (1,)).item()
-            h0 = torch.randint(0, h_max + 1, (1,)).item()
-            w0 = torch.randint(0, w_max + 1, (1,)).item()
+            if rng is not None:
+                x0 = int(rng.randint(0, mx + 1)) if mx > 0 else 0
+                y0 = int(rng.randint(0, my + 1)) if my > 0 else 0
+                z0 = int(rng.randint(0, mz + 1)) if mz > 0 else 0
+            else:
+                x0 = int(torch.randint(0, mx + 1, (1,)).item()) if mx > 0 else 0
+                y0 = int(torch.randint(0, my + 1, (1,)).item()) if my > 0 else 0
+                z0 = int(torch.randint(0, mz + 1, (1,)).item()) if mz > 0 else 0
 
-        src_patch  = source[:, d0:d0+pd, h0:h0+ph, w0:w0+pw]
-        body_patch = body[:, d0:d0+pd, h0:h0+ph, w0:w0+pw]
-        return src_patch, body_patch
+        patch_np = np.array(vol[x0 : x0 + px, y0 : y0 + py, z0 : z0 + pz], dtype=np.float32, copy=True)
+        patch = torch.from_numpy(patch_np).unsqueeze(0)  # (1, px, py, pz)
+
+        if self.augment:
+            flip_dims = [dim for dim in (1, 2, 3) if torch.rand(1).item() < 0.5]
+            if flip_dims:
+                patch = torch.flip(patch, dims=flip_dims)
+
+        return patch
 
     def __getitem__(self, idx: int) -> dict:
-        subj = self._subjects[idx]
+        dom_idx = idx % self.num_domains
+        dom_entries = self.entries_by_domain[dom_idx]
 
-        source = subj["source"].clone()       # (1, D, H, W)
-        body   = subj["sampling_map"].clone() # (1, D, H, W)
+        if self.augment:
+            s_idx = int(torch.randint(0, len(dom_entries), (1,)).item())
+            rng = None
+        else:
+            rng = np.random.RandomState(self.seed + idx)
+            s_idx = (idx // self.num_domains) % len(dom_entries)
 
-        # Crop guidé par le body label
-        source, body = self._random_label_crop(source, body)
-
-        # Augmentation
-        if self.augment and self._flip is not None:
-            tmp = tio.Subject(
-                source=tio.Image(tensor=source, type=tio.INTENSITY),
-                sampling_map=tio.Image(tensor=body, type=tio.LABEL),
-            )
-            tmp    = self._flip(tmp)
-            source = tmp["source"][tio.DATA]
-            body   = tmp["sampling_map"][tio.DATA]
+        entry = dom_entries[s_idx]
+        patch = self._extract_patch(entry, rng)
 
         return {
-            "source":       {tio.DATA: source},
-            "sampling_map": {tio.DATA: body},
-            "domain_id":    subj["domain_id"],
-            "subject_name": subj["subject_name"],
-            "domain_name":  subj["domain_name"],
+            "source": {tio.DATA: patch},
+            "domain_id": entry["domain_id"],
+            "subject_name": entry["subject_name"],
+            "domain_name": entry["domain_name"],
         }
 
 
-class InMemoryUnlearningDataModule(LightningDataModule):
+class CachedUnlearningDataModule(LightningDataModule):
+    """
+    DataModule rapide sur cache .npy (1 fichier float16 par patient, indexe par manifest.csv).
+    - Train / Val : lecture RAM (ou mmap) + coordonnees corps calculees a la volee (<1s) + lots equilibres par centre.
+    - Test (inference) : repart toujours des fichiers NIfTI complets d'origine (matrice & affine intactes).
+    """
+
     def __init__(
         self,
-        root_dir: str,
-        split_config: SplitConfigType = 0.8,
-        batch_size: int = 4,
-        patch_size: tuple = (5, 64, 64),
+        root_dir: str = "./data/PET-EARL/",
+        manifest_csv: str = "./data/manifest.csv",
+        active_domains: Optional[List[str]] = None,
+        eval_splits: Union[str, Sequence[str]] = ("test",),
+        batch_size: int = 20,
+        patch_size: Tuple[int, int, int] = (16, 64, 64),
         num_workers: int = 8,
-        queue_max_length: int = 600,    # ignoré, conservé pour compatibilité YAML
-        samples_per_volume: int = 4,    # ignoré, conservé pour compatibilité YAML
+        patches_per_epoch: int = 5000,
+        val_patches_per_epoch: int = 1000,
+        p_body: float = 0.90,
+        body_threshold: float = 0.2,
+        coord_stride: int = 4,
+        in_memory: bool = True,
         seed: int = 42,
+        **ignored_kwargs,
     ):
         super().__init__()
-        self.root_dir   = root_dir
-        self.split_config = split_config
-        self.batch_size = batch_size
-        self.patch_size = tuple(patch_size)
-        self.num_workers = num_workers
-        self.seed = seed
+        self.root_dir = root_dir
+        self.manifest_csv = manifest_csv
+        self.active_domains = list(active_domains) if active_domains is not None else None
+        self.eval_splits = [eval_splits] if isinstance(eval_splits, str) else list(eval_splits)
+        self.batch_size = int(batch_size)
+        self.patch_size = tuple(int(p) for p in patch_size)
+        self.num_workers = int(num_workers)
+        self.patches_per_epoch = int(patches_per_epoch)
+        self.val_patches_per_epoch = int(val_patches_per_epoch)
+        self.p_body = float(p_body)
+        self.body_threshold = float(body_threshold)
+        self.coord_stride = int(coord_stride)
+        self.in_memory = bool(in_memory)
+        self.seed = int(seed)
 
-        self.domain_to_id  = {}
-        self._train_data:  List[dict] = []
-        self._val_data:    List[dict] = []
-        self._val_subjects: List[tio.Subject] = []   # pour test_dataloader
+        self.domain_to_id: Dict[str, int] = {}
+        self.train_by_domain: List[List[dict]] = []
+        self.val_by_domain: List[List[dict]] = []
+        self.test_subjects: List[tio.Subject] = []
+        self._cache_loaded = False
 
-    def get_pet_body_files(self, files):
-        pet_files  = [f for f in files if f.startswith('PET')  and (f.endswith('.nii') or f.endswith('.nii.gz'))]
-        body_files = [f for f in files if f.startswith('body') and (f.endswith('.nii') or f.endswith('.nii.gz'))]
-        return (pet_files[0] if pet_files else None,
-                body_files[0] if body_files else None)
-
-    def _load_subjects_into_ram(
-        self,
-        subj_names: List[str],
-        domain_path: str,
-        domain_name: str,
-        domain_id: int,
-        desc: str,
-    ) -> List[dict]:
-        """
-        Charge chaque volume en RAM via tio (ToCanonical garantit l'orientation),
-        et retourne une liste de dicts de tenseurs prêts à l'emploi.
-        """
-        transform = tio.Compose([Float32Lambda(), tio.ToCanonical()])
-        result    = []
-
-        for name in tqdm(subj_names, desc=desc, unit="vol"):
-            path = os.path.join(domain_path, name)
-            pet_file, body_file = self.get_pet_body_files(os.listdir(path))
-            if not (pet_file and body_file):
-                continue
-
-            subject = tio.Subject(
-                source=tio.Image(os.path.join(path, pet_file),  type=tio.INTENSITY),
-                sampling_map=tio.Image(os.path.join(path, body_file), type=tio.LABEL),
-                domain_id=torch.tensor(domain_id).long(),
-                subject_name=name,
-                domain_name=domain_name,
+    def _load_one_cached(self, row_info: Tuple[str, str, int, str]) -> dict:
+        domain, subject_id, domain_id, cache_path = row_info
+        if not cache_path or not os.path.exists(cache_path):
+            raise FileNotFoundError(
+                f"Fichier cache .npy introuvable pour {domain}/{subject_id} : '{cache_path}'. "
+                f"Generez-le avec generate_dataset_manifest.py --create-cache."
             )
-            loaded = transform(subject)
+        vol = np.load(cache_path, mmap_mode=None if self.in_memory else "r")
+        s = self.coord_stride
+        sub = vol[::s, ::s, ::s] > self.body_threshold
+        coords = (np.argwhere(sub) * s).astype(np.int16)
+        return {
+            "volume": vol,
+            "coords": coords,
+            "domain_id": torch.tensor(domain_id, dtype=torch.long),
+            "subject_name": subject_id,
+            "domain_name": domain,
+        }
 
-            result.append({
-                "source":       loaded["source"][tio.DATA].float(),       # (1, D, H, W)
-                "sampling_map": loaded["sampling_map"][tio.DATA].float(), # (1, D, H, W)
-                "domain_id":    loaded["domain_id"],
-                "subject_name": loaded["subject_name"],
-                "domain_name":  loaded["domain_name"],
-            })
+    def _build_nifti_test_subjects(self, df: pd.DataFrame, domain_names: List[str]) -> List[tio.Subject]:
+        subjects: List[tio.Subject] = []
+        for domain in domain_names:
+            dom_id = self.domain_to_id[domain]
+            sub_df = df[(df["domain"] == domain) & (df["split"].isin(self.eval_splits))]
+            for row in sub_df.itertuples(index=False):
+                sid = str(row.subject_id)
+                subj_path = os.path.join(self.root_dir, domain, sid)
+                pet_file = str(getattr(row, "pet_file", "") or "")
+                if not pet_file:
+                    files = os.listdir(subj_path)
+                    pet_files = [f for f in files if f.lower().startswith("pet") and f.endswith((".nii", ".nii.gz"))]
+                    pet_file = pet_files[0] if pet_files else ""
+                if not pet_file:
+                    continue
+                subjects.append(
+                    tio.Subject(
+                        source=tio.Image(os.path.join(subj_path, pet_file), type=tio.INTENSITY),
+                        domain_id=torch.tensor(dom_id, dtype=torch.long),
+                        subject_name=sid,
+                        domain_name=domain,
+                        subject_path=subj_path,
+                    )
+                )
+        return subjects
 
-        return result
+    def setup(self, stage: Optional[str] = None):
+        if not os.path.exists(self.manifest_csv):
+            raise FileNotFoundError(f"Manifeste CSV introuvable : {self.manifest_csv}")
 
-    # ──────────────────────────────────────────────────────────────────────────
-    # setup
-    # ──────────────────────────────────────────────────────────────────────────
+        df = pd.read_csv(self.manifest_csv, dtype={"domain": str, "subject_id": str, "split": str}, keep_default_na=False)
+        if self.active_domains is not None:
+            domain_names = sorted(self.active_domains)
+        else:
+            domain_names = sorted(df[df["split"] == "train"]["domain"].unique().tolist())
 
-    def setup(self, stage=None):
-        if not os.path.exists(self.root_dir):
-            raise FileNotFoundError(f"Dossier racine introuvable : {self.root_dir}")
+        self.domain_to_id = {d: i for i, d in enumerate(domain_names)}
+        self.test_subjects = self._build_nifti_test_subjects(df, domain_names)
 
-        domain_names = sorted([
-            d for d in os.listdir(self.root_dir)
-            if os.path.isdir(os.path.join(self.root_dir, d))
-        ])
-        self.domain_to_id = {name: i for i, name in enumerate(domain_names)}
-        print(f"Mapping domaines : {self.domain_to_id}\n")
+        # En inference pure (stage == "test"), inutile de charger les .npy en RAM
+        if stage == "test" or self._cache_loaded:
+            print(f"[CacheData] Stage={stage} | Domaines={self.domain_to_id} | NIfTI inference={len(self.test_subjects)}")
+            return
 
-        rng = np.random.RandomState(self.seed)
+        from concurrent.futures import ThreadPoolExecutor
+        import time
 
-        for i, domain_name in enumerate(domain_names):
-            domain_id   = self.domain_to_id[domain_name]
-            domain_path = os.path.join(self.root_dir, domain_name)
+        t0 = time.time()
+        train_tasks: List[Tuple[str, str, int, str]] = []
+        val_tasks: List[Tuple[str, str, int, str]] = []
 
-            subjects_in_domain = sorted([
-                s for s in os.listdir(domain_path)
-                if os.path.isdir(os.path.join(domain_path, s))
-            ])
-            rng.shuffle(subjects_in_domain)
-            total_subj = len(subjects_in_domain)
+        for d in domain_names:
+            dom_id = self.domain_to_id[d]
+            sub_df = df[df["domain"] == d]
+            for r in sub_df[sub_df["split"] == "train"].itertuples(index=False):
+                train_tasks.append((d, str(r.subject_id), dom_id, str(r.cache_file)))
+            for r in sub_df[sub_df["split"].isin(self.eval_splits)].itertuples(index=False):
+                val_tasks.append((d, str(r.subject_id), dom_id, str(r.cache_file)))
 
-            current_config = (
-                self.split_config[i]
-                if isinstance(self.split_config, list)
-                else self.split_config
-            )
+        n_threads = min(16, max(1, os.cpu_count() or 1))
+        with ThreadPoolExecutor(max_workers=n_threads) as ex:
+            train_entries = list(ex.map(self._load_one_cached, train_tasks))
+            val_entries = list(ex.map(self._load_one_cached, val_tasks))
 
-            if isinstance(current_config, float):
-                train_count = int(total_subj * current_config)
-                test_count  = total_subj - train_count
-            elif isinstance(current_config, (tuple, list)) and len(current_config) == 2:
-                train_count, test_count = current_config
-                if train_count + test_count > total_subj:
-                    print(f"⚠️  {domain_name} : seulement {total_subj} sujets, plafonnement.")
-                    train_count = min(train_count, total_subj)
-                    test_count  = min(test_count, total_subj - train_count)
-            else:
-                raise TypeError(f"split_config invalide pour {domain_name} : {current_config}")
+        self.train_by_domain = [[] for _ in domain_names]
+        self.val_by_domain = [[] for _ in domain_names]
+        for e in train_entries:
+            self.train_by_domain[int(e["domain_id"].item())].append(e)
+        for e in val_entries:
+            self.val_by_domain[int(e["domain_id"].item())].append(e)
 
-            train_names = subjects_in_domain[:train_count]
-            val_names   = subjects_in_domain[train_count:train_count + test_count]
-            print(f"Domaine {domain_name:12} → Train: {len(train_names):3d}, Val: {len(val_names):3d} (Total: {total_subj})")
-
-            self._train_data.extend(self._load_subjects_into_ram(
-                train_names, domain_path, domain_name, domain_id,
-                desc=f"  [RAM] {domain_name} train",
-            ))
-            val_data = self._load_subjects_into_ram(
-                val_names, domain_path, domain_name, domain_id,
-                desc=f"  [RAM] {domain_name} val  ",
-            )
-            self._val_data.extend(val_data)
-
-        rng.shuffle(self._train_data)
-        rng.shuffle(self._val_data)
-
-        # Reconstruire des tio.Subject pour test_dataloader (volumes entiers)
-        self._val_subjects = [
-            tio.Subject(
-                source=tio.Image(tensor=d["source"], type=tio.INTENSITY),
-                sampling_map=tio.Image(tensor=d["sampling_map"], type=tio.LABEL),
-                domain_id=d["domain_id"],
-                subject_name=d["subject_name"],
-                domain_name=d["domain_name"],
-            )
-            for d in self._val_data
-        ]
-
+        self._cache_loaded = True
+        dt = time.time() - t0
+        ram_gb = sum(e["volume"].nbytes + e["coords"].nbytes for e in train_entries + val_entries) / (1024 ** 3)
+        mode_str = "RAM" if self.in_memory else "mmap"
         print(
-            f"\n[RAM] Chargement terminé — "
-            f"{len(self._train_data)} volumes train, "
-            f"{len(self._val_data)} volumes val en mémoire."
+            f"[CacheData:{mode_str}] Charge en {dt:.2f}s ({ram_gb:.2f} Go) | Domaines={self.domain_to_id} | "
+            f"Train={[len(x) for x in self.train_by_domain]} | Val/Test={[len(x) for x in self.val_by_domain]}"
         )
-
-    # ──────────────────────────────────────────────────────────────────────────
-    # DataLoaders
-    # ──────────────────────────────────────────────────────────────────────────
 
     def train_dataloader(self):
-        dataset = InMemoryVolumeDataset(
-            self._train_data,
+        if not self.train_by_domain or any(len(x) == 0 for x in self.train_by_domain):
+            return None
+        ds = CachedPatchDataset(
+            entries_by_domain=self.train_by_domain,
             patch_size=self.patch_size,
+            num_samples=self.patches_per_epoch,
             augment=True,
+            p_body=self.p_body,
+            coord_stride=self.coord_stride,
+            seed=self.seed,
         )
         return DataLoader(
-            dataset,
+            ds,
             batch_size=self.batch_size,
-            shuffle=True,
+            shuffle=False,  # Equilibre strict round-robin entre domaines ; randomisation dans __getitem__
             num_workers=self.num_workers,
             pin_memory=True,
             persistent_workers=self.num_workers > 0,
         )
 
     def val_dataloader(self):
-        dataset = InMemoryVolumeDataset(
-            self._val_data,
+        if not self.val_by_domain or any(len(x) == 0 for x in self.val_by_domain):
+            return None
+        ds = CachedPatchDataset(
+            entries_by_domain=self.val_by_domain,
             patch_size=self.patch_size,
+            num_samples=self.val_patches_per_epoch,
             augment=False,
+            p_body=self.p_body,
+            coord_stride=self.coord_stride,
+            seed=self.seed + 100000,
         )
         return DataLoader(
-            dataset,
+            ds,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=min(4, self.num_workers),
@@ -1377,14 +724,14 @@ class InMemoryUnlearningDataModule(LightningDataModule):
         )
 
     def test_dataloader(self):
-        """Volumes entiers en mémoire pour l'inférence patch-wise."""
-        if not self._val_subjects:
+        """Volumes NIfTI complets d'origine (matrice & affine intactes) pour l'inference."""
+        if not self.test_subjects:
             return None
-        test_dataset = tio.SubjectsDataset(self._val_subjects, transform=None)
+        test_dataset = tio.SubjectsDataset(self.test_subjects, transform=tio.Compose([Float32Lambda(), tio.ToCanonical()]))
         return tio.SubjectsLoader(
             test_dataset,
             batch_size=1,
-            num_workers=multiprocessing.cpu_count() // 2,
+            num_workers=min(8, max(1, multiprocessing.cpu_count() // 4)),
             pin_memory=True,
             shuffle=False,
         )

@@ -1,48 +1,29 @@
-try:
-    import resource
-    rlimit = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (4096, rlimit[1]))
-except ImportError:
-    resource = None
-
+import math
 import os
-from pet_harmonization.data import MultiDomainUnlearningDataModule
+from typing import Dict, List, Tuple, Union
 
-import logging
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torchio as tio
 import wandb
-import math
-from typing import Dict, List, Tuple, Union
-
 from monai.networks.blocks import UnetOutBlock
-from pytorch_lightning import LightningModule, Trainer
-from pytorch_lightning.loggers import WandbLogger
-from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning import LightningModule
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 from torchvision.utils import make_grid
 
-
 from pet_harmonization.models.attention import Attention, zero_module
-from pet_harmonization.models.fft import LearnableFFTHighPassFilter
-from pet_harmonization.utils import set_seed
 from pet_harmonization.models.base import (
     BasicBlock,
-    BasicUp,
     BasicDown,
+    BasicUp,
+    SequentialEmb,
     UnetBasicBlock,
     UnetResBlock,
-    SequentialEmb,
     save_add,
 )
-
-logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-logger = logging.getLogger(__name__)
-
-torch.set_float32_matmul_precision('high')
-torch.multiprocessing.set_sharing_strategy("file_system")
+from pet_harmonization.models.fft import LearnableFFTHighPassFilter
+from pet_harmonization.utils import dinsdale_confusion_loss, norm_to_suv, suv_to_norm
 
 
 def reparameterize(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
@@ -794,12 +775,10 @@ class UnlearningVAE(LightningModule):
         return list(self.vae.encoder.parameters())
 
     def _normalize(self, suv: torch.Tensor) -> torch.Tensor:
-        log = torch.log1p(suv)
-        return 2.0 * (log.clamp(0, self.suv_global_log_max) / self.suv_global_log_max) - 1.0
+        return suv_to_norm(suv, log_max=self.suv_global_log_max)
     
     def _denormalize(self, x_norm: torch.Tensor) -> torch.Tensor:
-        log = 0.5 * (x_norm.clamp(-1, 1) + 1.0) * self.suv_global_log_max
-        return torch.expm1(log)
+        return norm_to_suv(x_norm, log_max=self.suv_global_log_max)
 
     def _kl_confusion_loss(self, logits: torch.Tensor) -> torch.Tensor:
         """KL(pred || uniforme) — pousse le classifieur vers l'incertitude maximale."""
@@ -807,14 +786,10 @@ class UnlearningVAE(LightningModule):
         return F.kl_div(F.log_softmax(logits, dim=1), uniform, reduction="batchmean")
     
     def _confusion_loss(self, logits):
-        p    = F.softmax(logits, dim=1)
-        logp = torch.log(p + 1e-8)
-        return -logp.mean()
+        return dinsdale_confusion_loss(logits)
 
     def _confusion_loss_spatial(self, logits):
-        p    = F.softmax(logits, dim=1)
-        logp = torch.log(p + 1e-8)
-        return -logp.mean()
+        return dinsdale_confusion_loss(logits)
 
     def _log_dict(self, d: Dict[str, torch.Tensor], batch_size: int):
         for key, value in d.items():
@@ -907,8 +882,8 @@ class UnlearningVAE(LightningModule):
             loss_kl = loss_kl_content + loss_kl_style
 
             # Losses de reconstruction
-            x_01     = (x.clamp(-1, 1) + 1.0) / 2.0
-            x_hat_01 = (x_hat.clamp(-1, 1) + 1.0) / 2.0
+            x_01     = ((x.clamp(-1, 1) + 1.0) / 2.0).float()
+            x_hat_01 = ((x_hat.clamp(-1, 1) + 1.0) / 2.0).float()
             
             loss_l1 = F.l1_loss(x_hat, x)
             loss_ssim = 1.0 - self.ssim(x_hat_01, x_01)
@@ -968,8 +943,8 @@ class UnlearningVAE(LightningModule):
             loss_kl = loss_kl_content + loss_kl_style
 
             # SSIM attend des valeurs dans [0, 1]
-            x_01     = (x.clamp(-1, 1) + 1.0) / 2.0
-            x_hat_01 = (x_hat.clamp(-1, 1) + 1.0) / 2.0
+            x_01     = ((x.clamp(-1, 1) + 1.0) / 2.0).float()
+            x_hat_01 = ((x_hat.clamp(-1, 1) + 1.0) / 2.0).float()
             
             loss_l1         = F.l1_loss(x_hat, x)
             loss_ssim       = 1.0 - self.ssim(x_hat_01, x_01)
@@ -1064,8 +1039,8 @@ class UnlearningVAE(LightningModule):
         x_hat, mu_c, logvar_c, mu_s, logvar_s, z_content, z_style = self.vae.forward(x)
 
         # ── SSIM & Reconstruction ─────────────────────────────────────────────
-        x_01     = (x.clamp(-1, 1) + 1.0) / 2.0
-        x_hat_01 = (x_hat.clamp(-1, 1) + 1.0) / 2.0
+        x_01     = ((x.clamp(-1, 1) + 1.0) / 2.0).float()
+        x_hat_01 = ((x_hat.clamp(-1, 1) + 1.0) / 2.0).float()
         
         ssim_score      = self.ssim(x_hat_01, x_01)
         loss_l1         = F.l1_loss(x_hat, x)
@@ -1104,7 +1079,7 @@ class UnlearningVAE(LightningModule):
             # En stage 1, on veut bonne reconstruction ET bonnes classifications
             content_acc_deficit = (1.0 - content_acc).clamp(min=0.0)
             style_acc_deficit   = (1.0 - style_acc).clamp(min=0.0)
-            composite_score = loss_rec + 0.1 * content_acc_deficit + 0.1 * style_acc_deficit
+            composite_score = 10.0 + loss_rec + 0.1 * content_acc_deficit + 0.1 * style_acc_deficit
         else:
             # En stage 2, on exige le désapprentissage (content_acc proche du hasard)
             composite_score = loss_rec + 0.1 * content_acc_excess + 0.1 * style_acc_deficit
@@ -1122,7 +1097,7 @@ class UnlearningVAE(LightningModule):
             "val/composite_score": composite_score,
         }, bs)
 
-        if batch_idx == 0:
+        if batch_idx == 0 and self.logger is not None:
             z_content_norm = self.vae.content_norm(z_content)
             self._log_images(x, x_hat, suv_source, z_content_norm)
 
@@ -1149,7 +1124,7 @@ class UnlearningVAE(LightningModule):
         self.log("val/stage1_mean_acc", stage1_mean_acc, sync_dist=True)
 
         """Sauvegarde un checkpoint unique à la fin exacte du Stage 1 avec les métriques."""
-        if self.current_epoch == self.warmup_epochs - 1:
+        if self.current_epoch == self.warmup_epochs - 1 and not self.trainer.sanity_checking and len(self.trainer.checkpoint_callbacks) > 0:
             rec = float(metrics.get("val/rec_loss", 0.0))
             
             # Formatage identique au ModelCheckpoint classique
@@ -1176,12 +1151,13 @@ class UnlearningVAE(LightningModule):
         if self.trainer.global_rank != 0:
             return
 
-        suv_pred = self._denormalize(x_hat_norm)
+        suv_pred = self._denormalize(x_hat_norm).float()
+        suv_source = suv_source.float()
 
         # Inférence avec style neutre
-        z_style_zero = torch.zeros(x_norm.shape[0], self.vae.style_embedder.net[0].in_features, device=x_norm.device)
+        z_style_zero = torch.zeros(x_norm.shape[0], self.vae.style_embedder.net[0].in_features, device=x_norm.device, dtype=z_content_norm.dtype)
         x_hat_neutral_norm = self.vae.decode(z_content_norm, z_style_zero)
-        suv_neutral = self._denormalize(x_hat_neutral_norm)
+        suv_neutral = self._denormalize(x_hat_neutral_norm).float()
 
         if suv_source.ndim == 5:
             mid = suv_source.shape[2] // 2
@@ -1199,7 +1175,7 @@ class UnlearningVAE(LightningModule):
         imgs = torch.cat([src_slice, pred_slice, neutral_slice], dim=3)
         imgs = (imgs / display_max).clamp(0, 1)
 
-        grid = make_grid(imgs, nrow=1, padding=2)
+        grid = make_grid(imgs, nrow=1, padding=2).float()
         wandb.log({
             "Validation/Reconstruction": wandb.Image(
                 grid.permute(1, 2, 0).cpu().numpy(),
@@ -1233,152 +1209,3 @@ class UnlearningVAE(LightningModule):
             weight_decay=self.weight_decay,
         )
         return [opt_vae, opt_style_clf, opt_content_clf, opt_unlearn]
-
-
-if __name__ == "__main__":
-    os.environ["WANDB_API_KEY"] = "bdc8857f9d6f7010cff35bcdc0ae9413e05c75e1"
-    
-    cfg = {
-        "seed": 101,
-        "num_domains": 5,
-        "spatial_dims": 3,
-        "suv_global_log_max": 6.0,
-
-        # Datamodule (même config que le VAE)
-        "datamodule": {
-            "root_dir": "./data/PET-EARL/",
-            "split_config": [[60, 15], [60, 15], [0, 0], [60, 15], [60, 15], [60, 15]],
-            "batch_size": 16,
-            "patch_size": [16, 64, 64],
-            "num_workers": 24,
-            "queue_max_length": 4096,
-            "samples_per_volume": 64,
-        },
-
-        # Modèle
-        "input_shape": (16, 64, 64),
-        "in_channels": 1,               # 1 = image seule, 2 = image + FFT
-        "out_channels": 1,
-        "hidden_channels": [32, 64, 128, 256],
-        "kernel_sizes": [3, 3, 3, 3],
-        "strides": [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]],
-        "num_residual_blocks": 1,
-        "latent_channels": 64,
-        "style_channels": 256,
-        "use_fft": False,       # Concatène les features FFT en entrée
-        "fft_sigma": 7.5,
-        "fft_learnable": False, # False = filtre fixe (pas de gradient)
-
-        # Entraînement
-        "lr_vae": 1e-4,
-        "lr_clf": 1e-5,
-        "lr_classifiers_final": 1.0e-6,
-        "lr_unlearn": 5.0e-7,
-        "lr_unlearn_final": 1.0e-5,
-        "weight_decay": 1e-6,
-        "max_epochs": 140,
-        "precision": "bf16-mixed",
-        "limit_train_batches": 250,
-        "limit_val_batches": 50,
-        
-        # Paramètres d'ablation pour le classifieur
-        "clf_weight": 1.0,         # Poids de la classification
-        "kld_weight": 1e-6,        
-        "rec_weight": 1.0,         # Poids final de la reconstruction
-        "ssim_weight": 0.1,        # Poids du SSIM
-        "warmup_epochs": 40,       # Epochs pour le warmup progressif de la reconstruction (0.1 -> 1.0)
-        "k_style_steps": 2,
-        
-        # Harmonisation / Latent Dropout en Stage 2
-        "cfg_drop_prob": 0.1,         # Probabilité de masquer le style (0.1 = 10%)
-        "cfg_drop_mode": "gaussian",  # "gaussian" (bruit gaussien) ou "zero" (vecteur nul)
-        
-        # WandB / Sauvegarde
-        "project_name": "federated-pet",
-        "run_name": "Center Classifier (VAE Encoder) — 64 Channels + gaussian dropout",
-        "save_dir": "runs/sandbox-unlearn-vae/",
-    }
-
-    set_seed(cfg["seed"], workers=True)
-
-    from datetime import datetime
-    current_time = datetime.now().strftime("%Y_%m_%d_%H%M%S")
-    full_save_dir = os.path.join(cfg["save_dir"], current_time)
-    os.makedirs(full_save_dir, exist_ok=True)
-
-    # ── DataModule ────────────────────────────────────────────────────────
-    datamodule = MultiDomainUnlearningDataModule(**cfg["datamodule"])
-
-    # ── Modèle ────────────────────────────────────────────────────────────
-    model = UnlearningVAE(
-        num_classes=cfg["num_domains"],
-        input_shape=cfg["input_shape"],
-        in_channels=cfg["in_channels"],
-        hidden_channels=cfg["hidden_channels"],
-        kernel_sizes=cfg["kernel_sizes"],
-        strides=cfg["strides"],
-        num_residual_blocks=cfg["num_residual_blocks"],
-        latent_channels=cfg["latent_channels"],
-        style_channels=cfg["style_channels"],
-        use_fft=cfg["use_fft"],
-        fft_sigma=cfg["fft_sigma"],
-        lr_vae=cfg["lr_vae"],
-        lr_clf=cfg["lr_clf"],
-        lr_unlearn=cfg["lr_unlearn"],
-        lr_classifiers_final=cfg["lr_classifiers_final"],
-        lr_unlearn_final=cfg["lr_unlearn_final"],
-        weight_decay=cfg["weight_decay"],
-        clf_weight=cfg["clf_weight"],
-        kld_weight=cfg["kld_weight"],
-        rec_weight=cfg["rec_weight"],
-        ssim_weight=cfg["ssim_weight"],
-        warmup_epochs=cfg["warmup_epochs"],
-        k_style_steps=cfg["k_style_steps"],
-        cfg_drop_prob=cfg["cfg_drop_prob"],
-        cfg_drop_mode=cfg["cfg_drop_mode"],
-        spatial_dims=cfg["spatial_dims"],
-        suv_global_log_max=cfg["suv_global_log_max"]
-    )
-
-    # ── Logger WandB ──────────────────────────────────────────────────────
-    wb_logger = WandbLogger(
-        save_dir=full_save_dir,
-        project=cfg["project_name"],
-        name=cfg["run_name"],
-        config=cfg,
-    )
-
-    # ── Callbacks ──
-    checkpoint_callback = ModelCheckpoint(
-        dirpath=os.path.join(full_save_dir, "checkpoints"),
-        filename="{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-style={val/style_acc:.3f}-content={val/content_acc:.3f}",
-        monitor="val/composite_score",
-        mode="min",
-        save_last=True,
-        save_top_k=5,
-        auto_insert_metric_name=False,
-    )
-
-    # ── Trainer ───────────────────────────────────────────────────────────
-    trainer = Trainer(
-        logger=wb_logger,
-        default_root_dir=full_save_dir,
-        callbacks=[checkpoint_callback],
-        precision=cfg["precision"],
-        accelerator="gpu",
-        devices=1,
-        max_epochs=cfg["max_epochs"],
-        log_every_n_steps=1,
-        check_val_every_n_epoch=1,
-        num_sanity_val_steps=0,
-        limit_train_batches=cfg["limit_train_batches"],
-        limit_val_batches=cfg["limit_val_batches"],
-    )
-
-    logger.info("Lancement classification pure des centres TEP 🔬")
-    logger.info(f"  FFT: {'ON' if cfg['use_fft'] else 'OFF'} (learnable={cfg['fft_learnable']})")
-    logger.info(f"  Input channels: {cfg['in_channels']} → {cfg['in_channels'] * 2 if cfg['use_fft'] else cfg['in_channels']}")
-    logger.info(f"  Patch size: {cfg['datamodule']['patch_size']}")
-
-    trainer.fit(model, datamodule=datamodule)
-

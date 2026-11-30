@@ -9,11 +9,6 @@ import numpy as np
 
 from pet_harmonization.data import MultiDomainUnlearningDataModule
 from pet_harmonization.models.starganv2 import StarGANv2, StyleEncoder, StarGANv2Discriminator, StarGANv2Generator, StyleEmbedder
-from pet_harmonization.models.harmonization_vae import DisentangledHarmonizationVAE, UnlearningVAE, StandardHarmonizationVAE
-from pet_harmonization.models.unet_v2_skip import UnlearningUNet as UnlearningUNetSkip, SpectralUNetWithIntermediateFeatures
-from pet_harmonization.models.unet import UnlearningUNet as UnlearningUNetIFFN, UNet
-from pet_harmonization.models.domain_classifier import DomainClassifier
-from pet_harmonization.models.iffn import ImageFrequencyFusionModel
 from pet_harmonization.utils import set_seed
 
 
@@ -39,31 +34,11 @@ def infer_patch(model_type: str, model, patch_src: torch.Tensor, style: torch.Te
     if model_type == "stargan":
         patch_pred_norm = model.harmonize(patch_norm, z_style_fixed=style)
         patch_pred = model._denormalize(patch_pred_norm)
-        
-    elif model_type == "vae":
-        patch_pred_norm = model.vae.harmonize(
-            patch_norm, 
-            x_style_ref=None, 
-            z_style_fixed=style, 
-            alpha_style=alpha
-        )
-        patch_pred = model._denormalize(patch_pred_norm)
-        
-    elif model_type == "standard-vae":
-        patch_pred_norm = model(patch_norm)
-        patch_pred = model._denormalize(patch_pred_norm)
-        
-    elif model_type == "unet-skip":
-        patch_pred_norm = model.model.forward(patch_norm, t=None)
-        patch_pred = model._denormalize(patch_pred_norm)
-        
-    elif model_type == "unet-iffn":
-        feature_map = model.feature_extractor(patch_norm)
-        patch_pred_norm = model.model.forward(feature_map, t=None)
-        patch_pred = model._denormalize(patch_pred_norm)
-        
     else:
-        raise ValueError(f"Modèle inconnu : {model_type}")
+        raise ValueError(
+            f"Modele non gere ici : {model_type} "
+            f"(utiliser infer_vae_unlearning.py pour VAE ou infer_skip_unet_unlearning.py pour Skip-UNet)"
+        )
         
     return patch_pred
 
@@ -144,7 +119,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Inférence unifiée")
     parser.add_argument('--config-file', '-c', type=str, required=True)
     parser.add_argument('--ckpt-path', '-m', type=str, required=True)
-    parser.add_argument('--model-type', type=str, required=True, choices=['stargan', 'vae', 'unet-skip', 'unet-iffn', 'standard-vae'])
+    parser.add_argument('--model-type', type=str, default='stargan', choices=['stargan'])
     parser.add_argument('--style-ref', '-s', type=str, required=False, default=None)
     parser.add_argument('--filename', '-f', type=str, required=False, default=None)
     parser.add_argument('--alpha', type=float, required=False, default=0.0, help='Style interpolation factor (0.0 = full harmonization, 1.0 = original style)')
@@ -168,27 +143,8 @@ if __name__ == "__main__":
         generator = StarGANv2Generator(**config.get("generator", {}))
         discriminator = StarGANv2Discriminator(num_domains=pipeline_cfg["num_domains"], **config.get("discriminator", {}))
         model = StarGANv2.load_from_checkpoint(args.ckpt_path, generator=generator, style_encoder=style_encoder, style_embedder=style_embedder, discriminator=discriminator, strict=False, **pipeline_cfg)
-    
-    elif args.model_type == 'vae':
-        vae = DisentangledHarmonizationVAE(**config.get('vae', {}))
-        model = UnlearningVAE.load_from_checkpoint(args.ckpt_path, vae=vae, strict=True, **config.get('pipeline', {}))
-        
-    elif args.model_type == 'standard-vae':
-        vae = DisentangledHarmonizationVAE(**config.get('vae', {}))
-        model = StandardHarmonizationVAE.load_from_checkpoint(args.ckpt_path, vae=vae, strict=True, **config.get('pipeline', {}))
-    
-    elif args.model_type == 'unet-skip':
-        unet = SpectralUNetWithIntermediateFeatures(**config.get('unet', {}))
-        model = UnlearningUNetSkip.load_from_checkpoint(args.ckpt_path, model=unet, strict=True, **config.get('pipeline', {}))
-    
-    elif args.model_type == 'unet-iffn':
-        unet = UNet(**config.get('unet', {}))
-        feature_extractor = ImageFrequencyFusionModel(**config.get('feature_extractor', {}))
-        domain_classifier = DomainClassifier(**config.get('domain_classifier', {}))
-        model = UnlearningUNetIFFN.load_from_checkpoint(args.ckpt_path, model=unet, domain_classifier=domain_classifier, feature_extractor=feature_extractor, strict=False, **config.get('pipeline', {}))
-    
     else:
-        raise ValueError(f"Modèle inconnu ou mal formaté : {args.model_type}")
+        raise ValueError(f"Modele non gere ici : {args.model_type}")
 
     model.to(device)
     model.eval()
