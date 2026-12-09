@@ -1,5 +1,5 @@
 # Journal de Développement — Harmonisation TEP par Unlearning VAE
-**Dernière mise à jour** : 28 Novembre 2026
+**Dernière mise à jour** : 9 Décembre 2026
 
 Ce fichier sert de **mémoire persistante** entre les sessions de travail (changements de poste, changements de modèle IA). Toute nouvelle observation, tentative ou conclusion doit être **ajoutée à la fin** sans supprimer les sections récentes ni les acquis architecturaux.
 
@@ -176,6 +176,9 @@ Les tests univariés simples (`SUVmax` seul, *Cold Brain* seul, ratios inter-org
 ### B. 12 Pistes Architecturales (compatibles contrainte 2D/2.5D → 3D, *sliding window* + agrégation)
 
 #### Niveau 1 — Implémentables rapidement (1–3 jours, ~85 % du code existant réutilisé)
+0. **[PARADIGME ALTERNATIF — A TESTER EN FIN DE FEUILLE DE ROUTE] `OutputUnlearningUNet` : UNet End-to-End comme extracteur global + Unlearning de Dinsdale sur `x_hat`** *(dissocie des briques de regularisation radiomiques incrementales de la Section 10.B ; voir Section 10.C)* :
+   - **Principe** : l'integralite du UNet (`GroupNorm` partout, zero `BatchNorm` interne) sert d'extracteur jusqu'a l'image harmonisee finale `x_hat`, et la confusion de Dinsdale s'opere directement entre le **UNet global** et un `PatchResNet3D` externe sur `x_hat` (enrichi ensuite des regularisations radiomiques/invariants valides sur `SkipUNet`).
+   - **Statut** : mis de cote pour apres les ablations incrementales de regularisation radiomique/biologique sur `SkipUNet` ; aura ses propres fichiers dedies (`output_unet_unlearning.py` / `output_unet.yaml`).
 1. **Skip-UNet + Unlearning de Dinsdale corrigé avec *Skip Gating* multi-échelle** *(Dinsdale et al., NeuroImage 2021 ; Rethinking U-Net Skip Connections)* :
    - Corriger `_encode_features` / `_encoder_parameters` dans `unet_v2_skip.py` et retirer `torch.histc`.
    - Ajouter une **porte d'attention légère (*Skip Gate* canal + spatial)** sur chaque skip connection haute résolution avant la concaténation au décodeur.
@@ -218,8 +221,199 @@ Les tests univariés simples (`SUVmax` seul, *Cold Brain* seul, ratios inter-org
 12. **Pont de Diffusion Résiduel / *Flow Matching* Conditionné** *(CoLa-Diff, MICCAI ; Brownian Bridge Diffusion Model BBDM, CVPR 2023 ; Cascaded 3D PET Diffusion 2024–2025)* :
     - Transport continu direct de `x_source` vers `x_harmonisé` en 4–8 pas seulement (compatible *sliding window*, pas de bruit pur initial, pas d'instabilité GAN).
 
-### C. Plan d'Action Retenu (démarrage session suivante)
-- **Étape 1 (priorité immédiate, 1–2 jours)** : démarrer sur la **première approche (Skip-UNet / UNet Résiduel + Unlearning corrigé)** en intégrant les correctifs d'audit (`unet_v2_skip.py`, suppression de `torch.histc`, spectre différentiable ou ondelettes Haar + conservation de masse basse fréquence + `SpectralNorm` + continuité en Z).
-- **Étape 2 (3–5 jours)** : **Disentangled Skip-UNet (`GroupNorm` + `FiLM`)** + paires positives physiques simulées (`PSF` + bruit) + `CORAL`.
-- **Étape 3 (extension publication)** : ajout de la perte **Soft-GLCM différentiable GPU** ou ancrage **semi-supervisé `EARL2`**.
-- **Banc d'évaluation déjà prêt** : chaque nouveau modèle sera comparé directement au `VAE — Gaussian` sur `evaluate_harmonization_radiomics.ipynb` (foie/lésion, `EARL`, `ComBat`, `PCA`) et sur les cellules 5 (`Survie Cox OOF`) et 6 (`Histologie LOOCV`) de `evaluate_prognostic_harmonization.ipynb`.
+### C. Plan d'Action Retenu (mis a jour le 30 Nov. 2026 — approche strictement incrementale, 100 % PET standard sans EARL1/2)
+- **Etape 0 (en cours)** : terminer / evaluer la baseline `SkipUNetUnlearning` multi-echelles (`runs/skip-unet-unlearning-3d/2026_11_30_115858`) sur le banc `35/35` + `curie`.
+- **Axe 1 — Briques de regularisation radiomique & invariants biologiques (agnostiques a l'architecture, ajoutees une par une avec ablation)** :
+  1. **Increment 1 (priorite immediate)** : Classifieur de domaine sur **radiomiques differentiables haute frequence** (`Grad/Lap/HF-ratio + FFT 3D + Soft-GLCM`, 24 features, sur `x_hat`) + optionnellement transition Stage 2 plus douce (`lr_conf` progressif).
+  2. **Increment 2** : **Conservation locale de masse SUV basse frequence** (`L1` apres filtrage Gaussien + preservation `fo_mean` / `fo_log_energy`, sans figer `fo_std`/`fo_soft_entropy`).
+  3. **Increment 3** : **Preservation de rang biologique intra-centre** (*pairwise ranking* / `Spearman` differentiable sur `fo_mean`, `fo_p90`, `fo_p99`, `fo_log_energy`, `fo_iqr`).
+  4. **En reserve (a evaluer seulement si besoin)** : ratio de contraste local (`p95 / p25`) et isotropie des gradients 3D (`sp_gz ≈ (sp_gx + sp_gy)/2`).
+- **Axe 2 — Nouveau paradigme architectural (apres validation des increments de l'Axe 1)** : **`OutputUnlearningUNet`** (UNet global `GroupNorm` + `PatchResNet3D` sur `x_hat`, fichiers dedies, reutilisant les briques validees de l'Axe 1).
+- **Banc d'évaluation déjà prêt** : chaque incrément sera comparé directement au `VAE — Gaussian` et au `SkipUNet` de base sur `evaluate_harmonization_radiomics.ipynb` (foie/lésion, `EARL`, `ComBat`, `PCA`) et sur les cellules 5 (`Survie Cox OOF`) et 6 (`Histologie LOOCV`) de `evaluate_prognostic_harmonization.ipynb`.
+
+---
+
+## 10. Refactorisation `SkipUNetUnlearning`, Audit Dinsdale, Feuille de Route Incrementale & `OutputUnlearningUNet` (29–30 Nov. 2026)
+
+### A. Nettoyage du Depot, Manifeste `35/35` et Correctif `SkipUNetUnlearning`
+- **Nettoyage & standardisation** : archivage de la branche pseudo-EARL (`pseudo-earl-branch/`), suppression des scripts/modeles obsoletes, consolidation des primitives critiques dans `pet_harmonization/utils.py`, pipeline en 4 fichiers propres pour `vae_unlearning` et `skip_unet_unlearning`, generation du catalogue (`data/dataset_catalog.csv`), du manifeste equilibre `35/35` (`data/manifest.csv`) et du cache rapide `float16` (`data/cache_npy/`, 350 volumes, `CachedUnlearningDataModule`).
+- **Diagnostic et correctif `SkipUNetUnlearning`** (apres echec initial plafonnant a `val/domain_acc = 0.216 -> 0.243`) :
+  - Normalisation asymetrique : `BatchNorm3d` dans l'encodeur + bottleneck (indispensable pour preserver la signature scanner, confirme aussi sur le depot officiel de Dinsdale et le checkpoint VAE `2026_10_23_162550_gaussian`), `GroupNorm(8)` dans le decodeur.
+  - Initialisation Gaussienne `N(0, 0.02)` (`std = 0.1` sur `in_conv` pour eviter `running_var ~ 1e-6`), tete `ScaleDomainClassifier` alignee sur le VAE (`256 -> LN -> SiLU -> 256 -> LN -> SiLU -> 5`) + mini-extracteur 2x`Conv3d`+`GroupNorm` sur `s0`.
+  - Stage 1 conjoint sans `.detach()` + warmup progressif `rec_weight` (`0.1 -> 1.0`, `warmup_epochs: 20`) + recalibration cumulative exacte des stats `BatchNorm3d` sur les 25 derniers lots d'entrainement avant chaque validation (`_refresh_bn_stats`).
+  - **Resultat observe sur le run en cours (`2026_11_30_115858`)** : Stage 1 atteint `val/domain_acc = 0.896` (`rec = 0.0088`, sonde lineaire fraiche `0.841`), puis Stage 2 descend proprement (`dm = 0.251` a ep 33, sonde lineaire `0.307` des ep 24, `L1 = 0.0054`). Note : pour un futur run, adoucir la transition Stage 1 -> Stage 2 (`lr_conf` progressif `1e-6 -> 1e-5` ou `beta_confusion: 0.1 -> 2.0`).
+
+### B. [AXE 1 — PRIORITE IMMEDIATE, INCREMENTAL] Regularisations Radiomiques & Invariants Biologiques (100 % PET Standard, Agnostiques a l'Architecture)
+
+*Ces briques sont des modules de guidage/regularisation reutilisables indifferemment sur `SkipUNetUnlearning` ou `OutputUnlearningUNet` (sans aucune reference `EARL1`/`EARL2`). Elles doivent etre ajoutees et validees **une par une** par ablation.*
+
+- **Validation empirique CPU sur `44` radiomiques differentiables (`Train=1000`, `Val=500`, `35/35` patients disjoints, hasard `20 %`)** :
+  - `First-Order` seul (20 features dans masque corps `SUV > 0.2`) : `24,4 %` (`AUC = 0.549`) — **0 feature dans le Top-12** (domine par la biologie du patient, pas par le scanner).
+  - `Grad/Laplacien/HF-ratio` (10 features, `< 1 ms` GPU) : **`66,4 %` (`AUC = 0.871`)** ; `FFT Radial 3D` (8 features, `< 0,5 ms` GPU) : **`57,8 %` (`AUC = 0.841`)** ; `Soft-GLCM 3D` (6 features) : `31,8 %` ; **Total 44 features : `68,6 %` (`AUC = 0.897`)**.
+  - Top marqueurs scanner (Kruskal-Wallis `H`) : `sp_hf_ratio` (`266,1`), `sp_lap_abs` (`196,7`), `sp_lap_std` (`190,0`), `fft_band_7` (`144,0`), `sp_gmag_mean` (`87,1`), `sp_gz` (`82,0`), `sp_gx` (`76,4`), `glcm_homog` (`41,5`).
+  - *Avant vs Apres (`Val=200`)* : `PET Brut` = `64,0 %` (`MLP`) / `60,0 %` (`RF`) -> `SkipUNet ep 33` = `32,5 % / 31,0 %` (`Spearman rho First-Order = 0.998 - 0.9998`) vs `VAE-Gaussian ep 127` = `23,0 % / 22,5 %` (`Spearman rho = 0.949 - 0.989`).
+
+- **Ordre d'integration strictement incremental** :
+  1. **Increment 1 — Classifieur de domaine radiomique differentiable haute frequence sur `x_hat`** :
+     - Brancher un MLP (`LayerNorm + SiLU`) sur les **24 features scanner** (`Grad/Lap/HF-ratio + FFT 3D + Soft-GLCM`, extracteur GPU `< 3 ms`) en Stage 1 (`x_hat.detach()`) puis en confusion de Dinsdale en Stage 2 (`beta_rad * Conf(...)`).
+     - Ne PAS inclure les features `First-Order` dans la confusion.
+  2. **Increment 2 — Invariant physique : conservation locale de masse SUV basse frequence (`SUVmean` / `Energy`)** :
+     - Remplacer/completer la `L1` haute frequence en Stage 2 par `L1(Gauss3D(x_hat), Gauss3D(x)) + w_ssim * (1 - SSIM) + w_fo * L1([fo_mean, fo_log_energy](x_hat), [fo_mean, fo_log_energy](x))`.
+     - *Nuance critique* : conserver `fo_mean` (`SUVmean`), `fo_log_energy` (`Energy`) et `fo_p50` (physiquement invariants a une PSF normalisee), mais **ne pas figer en L1** `fo_std`, `fo_var`, `fo_kurt` ni `fo_soft_entropy` (gonfles par le bruit scanner).
+  3. **Increment 3 — Invariant biologique : preservation de rang intra-centre (`Pairwise Ranking` / `Spearman` differentiable)** :
+     - Sur les `8` patchs de chaque centre $c$ du mini-lot, penaliser toute inversion de rang biologique entre $f(x)$ et $f(\hat{x})$ pour `fo_mean`, `fo_p90`, `fo_p99`, `fo_log_energy`, `fo_iqr` (via marge par paires ou `SoftSort` / Blondel ICML 2020). Protege le `C-index` Cox et Kaplan-Meier sans bloquer le recalage entre centres.
+  4. **Pistes en reserve (a evaluer seulement si besoin apres Incr. 1–3)** :
+     - Ratio de contraste local sans dimension (`p95 / (p25 + eps)`, proxy patch du `TBR`, priorite faible).
+     - Isotropie des gradients 3D (`|sp_gz - 0.5 * (sp_gx + sp_gy)|` sur voxels isotropes 2 mm).
+
+### C. [AXE 2 — PARADIGME ARCHITECTURAL DISTINCT, A TESTER EN FIN DE FEUILLE DE ROUTE] `OutputUnlearningUNet`
+
+*Dissocie des regularisations de l'Axe 1 : il s'agit d'un autre paradigme architectural inspire directement du UNet de Dinsdale (`unet_2d_model.py` / `unet_model_multiple_unlearning.py`), a tester une fois les briques de l'Axe 1 validees sur `SkipUNet`.*
+
+- **Fichiers dedies (schema propre en 4 fichiers, separes de `skip_unet` et `vae`)** :
+  - `pet_harmonization/models/output_unet_unlearning.py`
+  - `configs/unlearning/output_unet.yaml`
+  - `scripts/train/train_output_unet_unlearning.py`
+  - `scripts/inference/infer_output_unet_unlearning.py`
+- **Principe architectural** :
+  - **Generateur** : UNet global 3D/2D en **`GroupNorm` partout** (zero `BatchNorm` interne -> zero derive `eval()`/inference, aucune recalibration BN).
+  - **Adversaire image externe** : `PatchResNet3D` (`BatchNorm3d`) directement sur l'image reconstruite `x_hat` (et optionnellement `dec1`), rejete a l'inference.
+  - **Stage 1 decouple** (`x_hat ≈ x` + `PatchResNet3D(x_hat.detach())`) -> **Stage 2 Dinsdale** (confusion retropropagee dans **tout le UNet** avec `lr_main` abaisse `1e-4 -> 2e-5` et rampe douce de `lr_conf`), en reintegrant les regularisations gagnantes de l'Axe 1 (classifieur radiomique haute frequence, conservation basse frequence, rang intra-centre).
+- **Banc comparatif final sur le manifeste unique `35/35` + `curie` zero-shot** :
+  - `PET Standard` vs `ComBat` vs `UnlearningVAE` vs `SkipUNetUnlearning` (+ increments Axe 1) vs `OutputUnlearningUNet` sur `evaluate_harmonization_radiomics.ipynb` et `evaluate_prognostic_harmonization.ipynb`.
+
+---
+
+## 11. Bilan V1 / V2 `SkipUNetUnlearning`, Constat d'Évaluation & Réorganisation par Familles d'Approches (2 Déc. 2026)
+
+### A. Historique & Résultats Comparés des Runs `SkipUNetUnlearning` (V0 -> V1 -> V2)
+1. **V0 — Baseline `SkipUNet` standalone (`2026_11_30_115858`, arrêté à `ep=33`)** :
+   - UNet 3D (`BatchNorm3d` encodeur, `GroupNorm` décodeur, `SkipGate`, 4 classifieurs d'échelles, `L1 voxel + 0.1*SSIM`, recalibration BN avant val).
+   - `val/domain_acc = 0.251`, `L1 = 0.0054`, mais les radiomiques haute fréquence gardaient encore un signal scanner (`32.5% / 31.0%` sur 200 patchs Val vs `23.0% / 22.5%` VAE).
+2. **V1 — Classifieur radiomique 24 HF + L1 lissée `3x5x5` + SSIM `0.1` (`2026_11_30_150421`, 150 epochs, best `ep=146`)** :
+   - Ajout de `DifferentiableHFRadiomicsExtractor` (`24` features : Grad/Lap, FFT 3D, Soft-GLCM — **sans First-Order**) + `L1 lissée 3x5x5` en Stage 2 + rampe `lr_conf`.
+   - **PyRadiomics 50 foies test (`10x5`)** : `H_med = 11.02`, `28/93` sig (`p < 0.01`), `65%` améliorées, biais foie `+1.92%` (vs `PET Brut` : `13.08`, `43/93` ; `VAE-Gaussian` : `11.06`, `29/93`, `61%`).
+   - **Curie (`n = 81`)** : *Cold Brain* préservé (`p = 0.033`), Histologie LOOCV en hausse sur `6/6` configs (`FirstOrder_18` : `AUC 0.677-0.691`, `Texture_75` : `0.632-0.633` > VAE), **mais** `Cox OS` plat/légèrement négatif (`0.586` vs `0.603` brut, `-0.018`) et overshoot `SUVmax` sur lésions chaudes (`+51.5%`).
+3. **V2 — Classifieur radiomique 35 features (+11 First-Order) + Ancres `SUVmean`/`Energy` + `stage2_ssim_weight=0.0` (`2026_12_01_153943`, 150 epochs, best `ep=134`)** :
+   - Ajout de 11 features First-Order de dispersion/histogramme/`SUVmax` dans la confusion, ancres `SUVmean`/`Energy`, `L1` lissée en SUV arithmétique (sans biais de Jensen), retrait de la `SSIM` en Stage 2, et 2 groupes de LR (`rad_decoder_lr_scale = 0.25`, `out_conv` exclu de `opt_conf`).
+   - **PyRadiomics 50 foies test (`10x5`)** : très forte harmonisation (`H_med = 9.38`, **`7/93` sig `p < 0.01`**, **`81%` améliorées**, seul modèle réduisant les First-Order biaisées du foie ; `0/24` HF sig sur 200 patchs).
+   - **Curie (`n = 81`)** : meilleur sur `SUVpeak` histologie (`AUC 0.683`, `BalAcc 64.0%`) et `All_93 BalAcc` (`64.5%`), **mais** chute sur `FirstOrder_18` LOOCV (`AUC 0.629-0.641`, `BalAcc 56.5%` vs `0.677-0.691` en V1 et `0.698-0.712 / 67.7%` VAE), `Cox OS` toujours plat (`0.603` / `0.570` vs `0.642 / 0.620` VAE `10/10` seeds), retour de l'overshoot `SUVmax` en fin de run (`+44.1%` à `ep134`) et dérive à `ep149` (`+8.0%` foie, `51/93` sig).
+
+### B. Leçons Clés (Réunion du 2 Déc. 2026)
+1. **Harmoniser les First-Order par confusion adversariale dégrade le signal biologique tumoral** : la chute spécifique de `FirstOrder_18` entre V1 (`0.691`) et V2 (`0.641`) suggère que les First-Order tumorales portent une information discriminante clé (CE vs Adénocarcinome, et probablement Cox) qu'il ne faut pas pousser par confusion.
+2. **Trop d'hyperparamètres et de learning rates** : multiplier `lr_main`, `lr_main_stage2`, `lr_dm`, `lr_dm_stage2`, `lr_conf_init`, `lr_conf`, `rad_decoder_lr_scale`, `rad_conf_weight`, ancres multiples crée une usine à gaz difficile à interpréter et instable en fin de run -> **revenir à 1 LR simple par stage (Stage 1 / Stage 2) et un nombre minimal de poids**.
+3. **Les métriques superficielles ne suffisent pas** : `V2 (ep134)` bat largement le VAE sur Kruskal-Wallis foie (`7/93` vs `29/93`), mais le VAE le domine nettement en survie Cox (`+0.039 / +0.051`, `10/10` seeds). L'adversarial pur est sous-contraint et variable d'un run à l'autre.
+
+### C. Réorganisation des Pistes par Familles d'Approches (Sans Diverger des Incréments Fixés)
+
+#### Famille 1 — Évaluation Biologique & Pronostique (transverse à toutes les méthodes)
+- **Référence Inter-Organes ↑ / Intra-Organes ↓ ancrée sur `EARL`** : mesurer sur nos centres déjà masqués (`liver`, `spleen`, `lung`, `brain`, `urinary_bladder`, `lesion`) le ratio séparation inter-organes / variance intra-organe inter-centres, avec `EARL1/2` comme base de comparaison.
+- **Survie & Histologie Curie** : garder Cox OS/TTF continu (10 seeds) + Histologie LOOCV + Cold Brain (en évitant de conclure sur une simple coupure médiane `SUVmax`).
+- **Validation multi-cohortes / *Leave-One-Center-Out* (moins prioritaire — en attente de labels)** : dès qu'un autre dataset avec étiquettes cliniques sera disponible, identifier un biomarqueur sur `X` cohortes, montrer son effacement sur 1 cohorte et sa préservation post-harmonisation.
+- **Écartés** : fantômes physiques (modèles trop instables dessus) et contamination synthétique PSF/bruit (biais machine réel trop complexe).
+
+#### Famille 2 — `SkipUNetUnlearning` Simplifié *(Priorité active : finir les incréments fixés avant de diverger)*
+1. **Nettoyage / Simplification préalable** : revenir à 1 seul LR pour Stage 1 et 1 LR pour Stage 2 (plus un facteur simple si nécessaire), retirer les First-Order de la confusion (`24` features HF uniquement, comme V1), et garder `SSIM = 0` en Stage 2 (ou ablation propre L1 lissée vs L1 classique).
+2. **Incrément suivant fixé (Axe 1, Incr. 3)** : **Préservation de rang biologique intra-centre** (*Pairwise Ranking* / `Spearman` différentiable sur `fo_mean`, `fo_p90`, `fo_p99`, `fo_log_energy`, `fo_iqr`) pour protéger directement le classement inter-patients (`C-index` Cox).
+
+#### Famille 3 — `OutputUnlearningUNet` *(Axe 2 déjà fixé, après les incréments Skip-UNet)*
+- UNet global 3D en `GroupNorm` partout (zéro `BatchNorm` interne) + `PatchResNet3D` externe sur `x_hat` (détails en Section 10.C).
+
+#### Famille 4 — Paradigme Contrastif Inter-Organes ↑ / Intra-Organes ↓ *(À intercaler en test entre deux évaluations UNet)*
+- **Remplacement pur du désapprentissage adversarial sur le UNet actuel** (1 seul optimiseur, 1 seul LR, zéro classifieur de domaine) :
+  - Batch mixte : patchs corps entier aléatoires + patchs centrés sur organes connus (`liver`, `spleen`, `lung`, `brain`, `urinary_bladder`, `lesion`).
+  - Reconstruction appliquée sur **100% des patchs** (garantit la reconstruction volume entier).
+  - Perte contrastive (`SupCon` / prototypes EMA) appliquée **uniquement sur les patchs étiquetés `(organe, centre)`** : positifs = même organe / centres différents ; négatifs = organes différents (y compris du même centre).
+  - Deux cibles simples à comparer : sur les **features du UNet** et/ou sur les **radiomiques différentiables locales** de `x_hat` (hors `TMTV`/`TLG`, impossibles par patch).
+
+#### Famille 5 — Pistes Secondaires / En Réserve *(Basse priorité — après avoir creusé le UNet)*
+- **VAE + Contrastif** (sans ComBat ; *DeepComBat* écarté car réintroduit les contraintes de ComBat ; *CALAMITI* distinct par son échange de style entre patients A/B + discriminateur, non retenu).
+- **Slice 2D / slab fin + Contrastif par centre** (tout en bas du palier : perte de contexte 3D en Z pour les radiomiques et coût mémoire trop lourd en corps entier).
+- **Coarse-to-Fine 3D** (écarté : trop complexe pour la physique locale TEP).
+
+---
+
+## 12. Identification & Validation des Biomarqueurs Impactés par la Signature Machine (3 Déc. 2026)
+
+### A. Hétérogénéité Inter-Centres & Interne à Curie (Foie sain `PET brut`, sphère)
+- **Profils physiques des 5 centres d'entraînement (`N = 1 444` foies sains)** : `SUVmean` varie peu (`2.36` à `2.54`), mais le bruit et la texture locale varient d'un facteur `1.6x` à `2.25x` (`a100` le plus lisse : `CV = 0.084`, `GLCM_Contrast = 0.517` -> `nantes/rennes` les plus bruités/nets : `CV = 0.114 - 0.134`, `GLCM_Contrast = 1.055 - 1.165`).
+- **Curie (`N = 81`) est la cohorte la plus hétérogène en interne** : `CV = 0.103` avec l'`IQR` le plus large des 6 cohortes (`0.036`, contre `0.013` pour `a100` et `0.017` pour `nantes`), s'étendant du profil lisse (`P10 = 0.076`) au profil très bruité (`P90 = 0.143`).
+
+### B. Criblage Univarié (93 Features) : Quelles Features Harmoniser en Priorité ?
+En croisant le biais scanner mesuré sur les **1 444 foies sains des 5 centres** (Kruskal-Wallis `H_foie5` : plus `H` est grand et `p` petit, plus le biais machine est fort) avec le pouvoir pronostique **univarié** sur la lésion la plus chaude de **Curie** (`OS` / `TTF` C-index, `Histologie` AUC), une **seule famille physique cohérente** (granularité / homogénéité locale voxel-à-voxel) cumule fort biais machine et fort gain pronostique post-harmonisation (`VAE - Gaussian`) :
+
+| Biomarqueur (tumeur Curie) | Biais scanner 5 centres (`H_foie5`) | `OS` C-index (`PET -> VAE-Gaussian`) | `TTF` C-index (`PET -> VAE-Gaussian`) | Histologie `AUC` (`PET`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `glrlm_ShortRunEmphasis` | `359.2` | `0.621 -> 0.655 (+0.034)` | `0.614 -> 0.642 (+0.028)` | `0.627` |
+| `glrlm_RunPercentage` | `373.7` | `0.618 -> 0.651 (+0.033)` | `0.608 -> 0.635 (+0.027)` | `0.611` |
+| `gldm_LargeDependenceEmphasis` | `374.3` | `0.619 -> 0.650 (+0.031)` | `0.608 -> 0.635 (+0.027)` | `0.587` |
+| `glszm_LargeAreaLowGrayLevelEmphasis` | `264.9` | `0.608 -> 0.649 (+0.041)` | `0.597 -> 0.638 (+0.041)` | `0.564` |
+| `glcm_Idm` (et `glcm_Id`) | `373.0` | `0.609 -> 0.648 (+0.039)` | `0.601 -> 0.634 (+0.033)` | `0.653` |
+| `gldm_SmallDependenceEmphasis` | `470.8` | `0.597 -> 0.634 (+0.037)` | `0.594 -> 0.629 (+0.035)` | `0.659` |
+
+- **Histologie (Adénocarcinome vs Épidermoïde, `n = 74`)** : les features à la fois très biaisées et très discriminantes sont `glcm_DifferenceEntropy` (`H = 371.3`, `AUC = 0.719`), `firstorder_Uniformity` (`H = 221.2`, `AUC = 0.731`) et `glrlm_GrayLevelNonUniformityNormalized` (`H = 223.6`, `AUC = 0.732`).
+- **Lien avec `Skip-UNet V2 (ep134)`** : `V2` n'améliorait que `GLSZM` (échelle macro : `0.608 -> 0.631`) et laissait plates les 5 features fines (`GLRLM`, `GLCM Idm`, `GLDM` : `0.604 - 0.612`), ce qui explique son absence de gain en survie `Cox OS` par rapport au `VAE - Gaussian`.
+
+### C. Validation Directe de la Fuite Machine : Corrélation `r(Foie sain, Tumeur)`
+Chez un même patient, la micro-texture du foie sain ne devrait pas corréler biologiquement avec celle de sa tumeur pulmonaire ; une corrélation de Spearman significative `r(foie, tumeur) > 0` mesure donc directement la **signature machine partagée** qui fuit dans la tumeur (y compris sans connaître l'étiquette scanner).
+
+- **Multi-centre (`a100 + chb + nantes + rennes`, `PET brut`, `N = 253`)** : **`34/93`** features corrèlent entre foie sain et tumeur (`p < 0.05`, dont **`24/93`** à `p < 0.01`), et **les 6 biomarqueurs de survie ci-dessus sont tous significativement touchés** (`r = +0.155` à `+0.242`, `p = 0.0001` à `0.013`). Sur les `N = 97` patients strictement appariés, **`VAE - Gaussian`** réduit les corrélations significatives de **`11/93 -> 3/93`** (`p < 0.05`) et **`3/93 -> 0/93`** (`p < 0.01`).
+- **Interne à Curie (apparié `N = 50`)** : **`VAE - Gaussian`** divise par plus de 2 la corrélation médiane `|r(foie, tumeur)|` (**`0.109 -> 0.042`**) et ramène le nombre de features corrélées (`p < 0.05`) de **`12/93 -> 3/93`** (niveau du hasard pur).
+- **Conclusion** : ces résultats confirment directement sur vraies données que `GLRLM`, `GLCM Idm`, `GLDM` et `GLSZM` sont contaminées par le bruitage machine dans la tumeur, et que retirer cette fuite révèle le signal pronostique.
+
+> **Règle modèle de référence** : seul **`VAE - Gaussian` (`harmonized-pet-gaussian`)** est conservé comme référence VAE (les anciennes colonnes `harmonized-pet-vae` dans `master_radiomics.csv` sont dépréciées et ignorées).
+
+---
+
+## 13. Bilan des Méthodes Testées (Verdicts), Diagnostic Contraste & Nouvelle Feuille de Route (`OutputUNet v2` -> `OutputVAE`) (4–9 Déc. 2026)
+
+### A. Tableau de Suivi & Verdicts de Toutes les Méthodes Évaluées
+
+*Protocole unifié : `Curie` externe zero-shot (`n = 81` OS/TTF sur 10 graines, `n = 74` Histologie LOOCV régularisée et `C=0.5`) + `240` VOIs multi-organes non vus (`10×4` : `a100`, `chb`, `nantes`, `rennes` × 6 organes), PyRadiomics `binWidth = 0.25` (`configs/pyradiomics_settings.yaml`).*
+
+| Méthode / Run | Scores clés (`OS` / `Hist C=0.5` / `Foie KW` / `Cerveau H` / `6 Org F` / `SUVmax>1.5x`) | Verdict (1–2 phrases : ce qui a marché / échoué) |
+| :--- | :--- | :--- |
+| **`PET Standard`** *(baseline)* | `OS=0.603` \| `Hist=0.620/0.636` \| `Foie=15.86 (74/93)` \| `Brain=9.45` \| `F=1.601` \| `0/81` | Référence brute fortement biaisée entre scanners (`74/93` features foie `p<0.01`) et fuite foie↔tumeur (`17/93`). |
+| **`VAE — Gaussian`** *(réf. VAE, `2026_10_23_162550`)* | **`OS=0.642 (p=0.045)`** \| `Hist=0.671/0.689` \| **`Foie=6.25 (0/93, +1.1%)`** \| **`Brain=2.49`** \| `F=1.793` \| `13/81` | **Meilleur modèle global en survie OS, Foie et Cerveau** grâce à un débruitage sélectif (`Foie Var -33%`, `Lésion Contr -32%`, ratio `38.1×`). **Points faibles** : pics `SUVmax` excessifs (`13/81 > 1.5x`, max `1.99x`), biais cerveau (`-16.8%`), dégradation vessie et histologie en retrait face au UNet. |
+| **`Skip-UNet Dinsdale L1 box`** *(`2026_12_03_151204`, ep95)* | `OS=0.590` \| `Hist=0.659/0.648` \| `Foie=14.34 (62/93, +7.0%)` \| `F=1.92–2.03` \| `1/81` | **Écarté** : préserve bien la séparation inter-organes (`F~2.0`), mais sans classifieur radiomique sur `x_hat` l'harmonisation foie reste quasi nulle (`62/93`) et l'OS n'avance pas. |
+| **`Skip-UNet Inc1`** *(`2026_12_04_122645`, `Rad27` + `L1-Gauss1.5`, sans contrastif, `inc1_last`)* | `OS=0.606` \| **`Hist=0.738/0.752`** (`Reg 0.701`) \| `Foie=10.76 (40/93, -8.0%)` \| `Brain=9.53` \| `F=1.846` \| **`0/81`** | **Meilleur Skip-UNet en Histologie (+12 pts vs PET) et fidélité SUV (`0/81`, max `1.07x`)**, avec fuite foie↔tumeur éliminée (`0/93`). **Point faible** : harmonisation foie/cerveau encore incomplète (`s0` laisse passer le bruit 2 mm) et `Cox OS` plafonné à `0.606`. |
+| **`Skip-UNet Inc2 fort`** *(`2026_12_06_105017`, contrastif fort, `inc2f_ep113`)* | `OS=0.578` \| `Hist=0.639/0.580` \| **`Foie=4.03 (7/93, +2.1%)`** \| `Brain=9.80` \| `F=1.668` \| `2/81` | **Record absolu en Foie KW (`4.03`, bat le VAE `6.25` de 36 %)** et biais SUV très serré sur les 6 organes. **Point faible** : sur-harmonise la biologie tumorale (`Hist`, `Sain/Lés`, `Fisher` et `OS` en baisse). |
+| **`Skip-UNet Inc2b Light`** *(`2026_12_06_181932`, contrastif léger ÷4–5×, `inc2b_last` / `ep135`)* | `OS=0.580–0.592` \| `Hist=0.641–0.692` (`Reg 0.682–0.700`) \| `Foie=7.60 (9/93, -2.0%)` \| `Brain=11.58` \| `F=1.801–1.871` \| `0–2/81` | **Meilleur compromis Skip-UNet Foie KW (`7.60`, `9/93`) + biologie (`Foie/Rate 98.8%`, `Lésion H=1.63`)**. **Point faible** : le contrastif sur `Rad27` n'aide pas `Cox OS` (`0.580–0.592`) et laisse `Brain H` élevé (`11.6`). |
+| **`Skip-UNet Inc3 (No-s0)`** *(`2026_12_07_130535` -> `2026_12_08_101335`, sans `s0`, sans contrastif)* | `OS=0.579–0.605` \| `Hist=0.518–0.616` \| `Foie=10.72–14.99` \| `Brain=9.4–13.7` \| `F=1.49–1.88` \| `0/81` (`9/81` last) | **Abandonné (ablation décisive)** : couper `s0` sous `L1-Gauss1.5` détruit **`89 %` du contraste lésionnel** (`26.0 -> 2.78`), effondre `corr_PET` (`0.955 -> 0.55`) et l'histologie sous le PET brut, tout en lissant tous les centres uniformément sans réduire l'écart relatif `rennes/a100`. Prouve que `s0` est indispensable au contraste tumoral. |
+| **`OutputUnlearningUNet v1`** *(`2026_12_08_154813`, `UNet GN` + `PatchResNet3D[x,10*HF]` + `Rad27` + `L1-Gauss1.5`, `ep41/ep46/ep48`)* | `OS=0.608` (`TTF=0.594`) \| `Hist=0.706/0.720` \| **`Foie=5.53 (5/93)`** / `7.42 (1/93)` \| **`Brain=7.50`** \| **`LOCO 95.8%, F=2.054`** \| **`0/81`** | **Très prometteur sur le paradigme image-level** : bat déjà le VAE en Foie KW (`5.53`), 1er UNet à réduire `Brain H` (`9.45 -> 7.50`), record `6 Org LOCO (95.8%)` / `Foie-Rate (F=0.70)`, bat le VAE en Histologie (`0.720`) et meilleur `OS/TTF` UNet. **Point faible** : `L1-Gauss1.5` seule + `lr_conf` trop fort (`5e-6` vs `1e-5`) provoque un sur-lissage sévère (`Liv Var 0.011`, `Les Contr 2.08`, `SUVmax 0.60`) puis des striures verticales après `ep52`. |
+
+### B. Diagnostic Transverse Clé : Ratio `Contraste Lésion / Bruit Foie`
+
+Le croisement direct des 40 patients test (`10×4`) montre la condition exacte pour gagner simultanément sur `Cox OS`, `Histologie` et `KW` :
+- **`PET Brut`** : `Foie Var = 0.073` (`a100=0.038 .. rennes=0.147`) | `Lésion Contr = 26.00` (ratio `32.8×`).
+- **`VAE — Gaussian`** : `Foie Var = 0.049` (`-33 %`, aligne `a100/chb/nantes` à `0.04–0.05`) | `Lésion Contr = 17.76` (`-32 %` seulement -> ratio **monte à `38.1×`**) | `corr_PET(OS-tex) = 0.904`.
+- **`Inc3` & `Out v1`** : `Lésion Contr` écrasé à `1.16–3.04` (`-89 %` à `-95 %`) à cause de l'espace nul `7.1 mm` de `L1-GaussIso1.5` seule -> `corr_PET` chute (`0.45–0.72`), plafonnant `Cox OS`.
+- **Règle d'ingénierie retenue** : ne plus jamais laisser un espace nul de `7 mm` sans contrainte haute fréquence face à un adversaire puissant (`PatchResNet3D`), et protéger explicitement le contraste intra-tumoral (`SUV > 3.5`).
+
+### C. Feuille de Route Réorganisée (Priorité Ordonnée)
+
+#### 1. En cours — `OutputUnlearningUNet v2` (Anti-flou & Anti-striures)
+- **Fichiers** : `pet_harmonization/models/output_unet_unlearning.py`, `configs/unlearning/output_unet_v2.yaml`, `scripts/train/train_output_unet_unlearning.py`, `scripts/inference/infer_output_unet_unlearning.py`.
+- **Correctifs ciblés** : reprise directe des poids Stage 1 validés (`--init-weights stage1_final_epoch=019`, `rec=0.0049`, `dm=0.904`, `rad=0.626`), reconstruction **`L1-Gauss(sigma=1.0, 4.7 mm) + rappel de netteté (0.30 * L1_voxel + 0.05 * SSIM) + ancres SUV (0.20/0.04)`**, `PatchResNet3D` conservant `hf_sigma=1.5` (`10× HF`), et ratio d'optimisation calmé à **`10:1`** (`lr_main=2e-5`, `lr_conf=2e-6`, rampe 10 époques).
+- **Objectif** : conserver les gains d'`Out v1` (`Foie KW ~5–6`, `Brain H < 7.5`, `Hist > 0.72`, `6 Org F ~2.0`) tout en ramenant la netteté/contraste tumoral au niveau du VAE (`Les Contr ~14–18`, `SUVmax ~0.95–1.0`, `corr_PET ~0.90`) pour débloquer `Cox OS >= 0.64`.
+
+#### 2. Axe 3A — `OutputVAE` Classique (1 seul espace latent `z` + Unlearning Image-Level)
+- **Principe** : VAE 3D standard (sans branche style, sans skip `s0` ; `GroupNorm` + bottleneck variationnel `z ~ q(z|x)`), qui possède naturellement le biais inductif prouvé du VAE (`Cox OS = 0.642`, `Brain H = 2.49`, fort ratio `Lésion/Foie`), couplé directement à notre pipeline **image-level sur `x_hat`** (`PatchResNet3D[x_hat, 10*HF]` + `Rad27` + ancres SUV `0.20/0.04`).
+- **Gain attendu** : éliminer les 3 défauts du VAE d'octobre (`13/81` pics `SUVmax > 1.5x`, biais cerveau `-16.8%`, histologie `0.67`) tout en gardant une architecture simple à 1 espace latent et entraînée proprement sur le manifeste `35/35`.
+
+#### 3. Axe 3B — `OutputVAE` Dual-Decode (`Content + Style` à Double Décodage Simultané)
+- **Principe (lève structurellement le conflit reconstruction vs harmonisation)** :
+  - L'encodeur bifurqué produit `(z_content, z_style)`, et le décodeur génère **2 images à chaque itération** :
+    1. **Branche 1 — Reconstruction fidèle avec style natif** : `x_rec = Dec(z_content, z_style)`
+       - Perte de reconstruction **exacte (`L1` voxel + `SSIM`)** `x_rec ≈ x` (zéro conflit, zéro flou).
+       - `PatchResNet3D(x_rec)` et `Rad27(x_rec)` **doivent reconnaître le vrai centre** (`CrossEntropy(y)`) -> force la signature scanner à passer par `z_style`.
+    2. **Branche 2 — Sortie harmonisée en mode neutre/canonique** : `x_harm = Dec(z_content, z_style_0)` (`z_style_0` fixe `N(0, I)` ou `0`)
+       - **Confusion de Dinsdale sur `x_harm`** : `PatchResNet3D(x_harm)` et `Rad27(x_harm)` **ne doivent plus reconnaître le centre** (entropie maximale `1/5`), rétropropagée sur `z_content` + décodeur.
+       - **Invariants quantitatifs (`x_harm` vs `x`)** : `L1-Gauss` + ancres `SUVmean`/`Energy` (+ `Hot-L1` optionnel) pour verrouiller l'échelle SUV (évite les dérives `-19%/-28%` des anciens styles médians).
+  - **Garde-fou technique critique** : en Étape B, entraîner les classifieurs sur les deux vues (`x_rec.detach()` et `x_harm.detach()`, avec gestion propre des stats BN entre `x_rec` et `x_harm`) afin que `x_harm` ne puisse jamais tromper `PatchResNet3D` par un simple décalage de distribution artificiel.
+
+#### 4. Axe 3C — Incrément Final : Apprentissage Contrastif Ciblé (sur `OutputVAE Dual-Decode` ou `OutputUNet`)
+- **Auto-cohérence pairée exacte `(x_rec, x_harm)`** : les deux images représentent exactement le **même patch patient** sous deux styles différents (natif vs neutre) -> cycle léger `Enc_content(x_harm) ≈ z_content.detach()` (ou `InfoNCE` pairé) garantissant l'invariance stricte de `z_content` au changement de style.
+- **Contrastif inter-centres / inter-organes intelligent** (appliqué **uniquement sur `x_harm`**, jamais sur `x_rec`, en s'appuyant sur des paires positives anatomiques/organes propres plutôt que sur le `Rad27` global de `Inc2`) pour maximiser le ratio `Inter-Organes ↑ / Intra-Organes ↓` sans éroder les features pronostiques.
+
+

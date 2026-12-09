@@ -3,7 +3,7 @@ WANDB_API_KEY: wandb_v1_MmaS21FpFjiuCxZQH91yVUY05FE_pK1k9VYhkOLPP8OutTVRcUQ2n0DY
 
 project_name: federated-pet
 dir_name: runs/skip-unet-unlearning-3d
-name: Skip-UNet 3D + Multi-Scale Unlearning (16x64x64, manifest)
+name: Skip-UNet 3D Inc1 (L1-GaussIso1.5 + Rad27 cible Shiri-Alsyed + Ancres SUV)
 
 datamodule:
     use_cache: true             # true -> CachedUnlearningDataModule (.npy float16) ; false -> TorchIO .nii.gz
@@ -59,21 +59,38 @@ pipeline:
     max_epochs: 150
     clf_weight: 1.0
     rec_weight: 1.0
-
-    beta_confusion: 0.5
-    beta_max: 2.0
     k_conf_steps: 1
 
-    ssim_weight: 0.2            # Aligne sur le VAE pour ne pas ecraser la CE en Stage 1
-    stage2_lowfreq_weight: 1.0  # Preserve les niveaux SUV moyens (foie, rate, vessie, tumeurs)
-    stage2_l1_weight: 0.25      # Allege en Stage 2 pour ne pas bloquer l'unlearning des hautes frequences
+    # Pertes (Increment 1 : L1 gaussienne 3D calibree ~5% COV + ancres SUV legeres + rad_clf 39 features ciblees)
+    ssim_weight: 0.0
+    stage2_lowfreq_weight: 1.0
+    lowfreq_mode: gaussian       # Gaussienne 3D separable isotrope (FWHM ~ 7.1mm, 2x2x2mm) -> Les COV(SUVmean)=2.0% (p75=3.5%)
+    lowfreq_sigma_xy: 1.5
+    lowfreq_sigma_z: 1.5
+    stage2_suv_mean_weight: 0.15   # Ancre quantitative legere SUVmean (bloque la derive +12% en fin de Stage 2)
+    stage2_suv_energy_weight: 0.03 # Ancre legere Energy/RMS (Shiri COV <= 5%)
+    suv_anchor_body_threshold: 0.2
+
+    # Classifieur radiomique cible (27 features : SpatialHF6 + GLCM9 + GLRLM4 + GLDM/GLSZM4 + FO_targeted4, sans FFT)
+    use_radiomics_clf: true
+    rad_spatial_mode: hf_6       # 6 gradients/Laplacien/hf_ratio valides (retire gmag_std, locstd_std, lap_std, locstd_mean)
+    rad_use_fft: false           # Retire fft_band_0..7 (0 biais scanner sur patchs 16x64x64, fort signal bio)
+    rad_use_soft_glcm: true
+    rad_use_glcm_extended: true
+    rad_use_soft_glrlm: true
+    rad_use_soft_gldm: true
+    rad_fo_mode: targeted_4      # Uniquement Variance/Uniformity/LocVar/LocMAD (exclut Entropy/IQR/Range/SUVmax)
+    rad_clf_hidden_dim: 128
+    rad_clf_weight: 1.0
+    rad_conf_weight: 1.0
+    rad_decoder_lr_scale: 0.25
+    rad_body_suv_threshold: 0.2
     lambda_composite: 0.1
 
-    lr_main: 1.0e-4
-    lr_dm: 5.0e-5
-    lr_dm_min_factor: 0.2
-    lr_conf: 1.0e-5
-    lr_conf_final: 1.0e-6
+    # Schema Dinsdale direct : 1 LR en Stage 1, LR constants en Stage 2 (sans rampe)
+    lr_main: 1.0e-4             # Stage 1 (UNet + classifieurs)
+    lr_main_stage2: 1.0e-5      # Stage 2 (UNet + classifieurs)
+    lr_conf: 5.0e-6             # Stage 2 (confusion encodeur + skip gates)
     weight_decay: 1.0e-6
     bn_recalib_batches: 25      # Recalibration exacte des running-stats BN sur 25 lots train avant val/checkpoint (~1s)
     suv_global_log_max: 6.0
@@ -83,7 +100,7 @@ pipeline:
 # =============================================================================
 model_checkpoint:
     monitor: val/composite_score
-    filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-dm={val/domain_acc:.3f}"
+    filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-dm={val/domain_acc:.3f}-rad={val/rad_domain_acc:.3f}"
     every_n_epochs: 1
     save_last: true
     save_top_k: 5

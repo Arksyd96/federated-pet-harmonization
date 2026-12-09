@@ -1,0 +1,117 @@
+SEED: 101
+WANDB_API_KEY: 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
+
+project_name: federated-pet
+dir_name: runs/skip-unet-unlearning-3d
+name: Skip-UNet 3D Inc2b (Inc1 Rad27+L1-GaussIso1.5 + Contrastif Light InfoNCE & CORAL)
+
+datamodule:
+    use_cache: true
+    root_dir: ./data/PET-EARL/
+    manifest_csv: ./data/manifest.csv
+    active_domains:
+        - a100
+        - chb
+        - lacassagne
+        - nantes
+        - rennes
+    batch_size: 40              # 8 patchs/centre x 5 centres (equilibre ideal pour InfoNCE & CORAL)
+    patch_size: [16, 64, 64]
+    num_workers: 8
+    patches_per_epoch: 6000
+    val_patches_per_epoch: 1200
+    p_body: 0.90
+    body_threshold: 0.2
+    coord_stride: 4
+    in_memory: true
+
+model:
+    in_channels: 1
+    out_channels: 1
+    spatial_dims: 3
+    hidden_channels: [32, 64, 128, 256]
+    kernel_sizes: [3, 3, 3, 3]
+    strides: [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]]
+    num_res_blocks: 1
+    norm_type: batch
+    decoder_norm_type: group
+    num_groups: 8
+    dropout: 0.0
+    use_res_block: true
+    learnable_interpolation: true
+    use_skip_gates: true
+    use_residual: false
+    alpha_residual: 1.0
+
+pipeline:
+    num_domains: 5
+    classifier_hidden_dim: 256
+    use_shallow_pre_conv: true
+    scale_weights: [2.0, 1.2, 1.0, 1.0]
+
+    warmup_epochs: 20
+    max_epochs: 150
+    clf_weight: 1.0
+    rec_weight: 1.0
+    k_conf_steps: 1
+
+    # Base Increment 1 : L1 gaussienne 3D isotrope (FWHM ~ 7.1mm) + ancres SUV renforcees (protege FO18/SUVmax)
+    ssim_weight: 0.0
+    stage2_lowfreq_weight: 1.0
+    lowfreq_mode: gaussian
+    lowfreq_sigma_xy: 1.5
+    lowfreq_sigma_z: 1.5
+    stage2_suv_mean_weight: 0.20
+    stage2_suv_energy_weight: 0.04
+    suv_anchor_body_threshold: 0.2
+
+    # Classifieur radiomique cible (27 features Shiri/Alsyed + SpatialHF6, sans FFT)
+    use_radiomics_clf: true
+    rad_spatial_mode: hf_6
+    rad_use_fft: false
+    rad_use_soft_glcm: true
+    rad_use_glcm_extended: true
+    rad_use_soft_glrlm: true
+    rad_use_soft_gldm: true
+    rad_fo_mode: targeted_4
+    rad_clf_hidden_dim: 128
+    rad_clf_weight: 1.0
+    rad_conf_weight: 1.0
+    rad_decoder_lr_scale: 0.25
+    rad_body_suv_threshold: 0.2
+
+    # Increment 2b (Light) : Module Contrastif dose ~1x rec_loss (evite la sur-harmonisation de Inc2 fort)
+    stage2_contrastive_rad_weight: 0.0025 # InfoNCE tissu-apparie sur Rad27 (divise par 4 vs 0.01)
+    stage2_coral_rad_weight: 0.01         # Alignement moments CORAL doux sur Rad27 (divise par 5 vs 0.05)
+    stage2_contrastive_bn_weight: 0.001   # InfoNCE leger sur bottleneck s3 (divise par 5 vs 0.005)
+    contrastive_tau_nce: 0.2
+    contrastive_tau_bio: 0.35
+
+    lambda_composite: 0.1
+
+    lr_main: 1.0e-4
+    lr_main_stage2: 1.0e-5
+    lr_conf: 5.0e-6
+    weight_decay: 1.0e-6
+    bn_recalib_batches: 25
+    suv_global_log_max: 6.0
+
+model_checkpoint:
+    monitor: val/composite_score
+    filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-dm={val/domain_acc:.3f}-rad={val/rad_domain_acc:.3f}"
+    every_n_epochs: 1
+    save_last: true
+    save_top_k: 5
+    mode: min
+    verbose: true
+    auto_insert_metric_name: false
+
+trainer:
+    precision: bf16-mixed
+    accelerator: gpu
+    devices: 1
+    log_every_n_steps: 1
+    min_epochs: 25
+    max_epochs: 150
+    check_val_every_n_epoch: 1
+    num_sanity_val_steps: 0

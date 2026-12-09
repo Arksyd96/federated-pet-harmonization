@@ -56,13 +56,7 @@ def main(args):
     datamodule = CachedUnlearningDataModule(**dm_cfg) if use_cache else MultiDomainUnlearningDataModule(**dm_cfg)
     model = SkipUNet(**config.get("model", {}))
 
-    if args.resume_checkpoint:
-        logger.info(f"Reprise depuis : {args.resume_checkpoint}")
-        pipeline = SkipUNetUnlearning.load_from_checkpoint(
-            args.resume_checkpoint, model=model, strict=False, **config.get("pipeline", {})
-        )
-    else:
-        pipeline = SkipUNetUnlearning(model=model, **config.get("pipeline", {}))
+    pipeline = SkipUNetUnlearning(model=model, **config.get("pipeline", {}))
 
     callbacks = [
         ModelCheckpoint(
@@ -80,8 +74,10 @@ def main(args):
         **config.get("trainer", {}),
     )
 
+    if args.resume_checkpoint:
+        logger.info(f"Reprise exacte (poids + optimiseurs + epoch) depuis : {args.resume_checkpoint}")
     logger.info("Lancement de l'entraînement Skip-UNet Unlearning.")
-    trainer.fit(pipeline, datamodule=datamodule)
+    trainer.fit(pipeline, datamodule=datamodule, ckpt_path=args.resume_checkpoint)
 
 
 if __name__ == "__main__":

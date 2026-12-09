@@ -1170,16 +1170,17 @@ class UnlearningVAE(LightningModule):
             pred_slice = suv_pred[:, mid:mid+1, :, :]
             neutral_slice = suv_neutral[:, mid:mid+1, :, :]
 
-        display_max = max(5.0, src_slice.max().item(), pred_slice.max().item(), neutral_slice.max().item())
+        display_max = max(5.0, float(torch.quantile(src_slice[:8].reshape(-1), 0.995).item()))
         
-        imgs = torch.cat([src_slice, pred_slice, neutral_slice], dim=3)
+        imgs = torch.cat([src_slice[:8], pred_slice[:8], neutral_slice[:8]], dim=3)
         imgs = (imgs / display_max).clamp(0, 1)
 
         grid = make_grid(imgs, nrow=1, padding=2).float()
+        grid_u8 = grid.permute(1, 2, 0).mul(255.0).round().clamp(0.0, 255.0).byte().cpu().numpy()
         wandb.log({
             "Validation/Reconstruction": wandb.Image(
-                grid.permute(1, 2, 0).cpu().numpy(),
-                caption=f"Source | Recon | Harmonisée (style nul) (epoch {self.current_epoch})"
+                grid_u8,
+                caption=f"Source | Recon | Harmonisee (style nul) (epoch {self.current_epoch}, dmax={display_max:.1f} SUV)"
             )
         })
         

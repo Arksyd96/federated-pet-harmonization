@@ -1,0 +1,126 @@
+SEED: 101
+WANDB_API_KEY: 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
+
+project_name: federated-pet
+dir_name: runs/output-unet-unlearning-3d
+name: "Output-UNet 3D v2 (Base propre: L1-Gauss1.0 + L1vox0.30 + SSIM0.05 + PatchResNet3D + Rad27)"
+
+datamodule:
+    use_cache: true
+    root_dir: ./data/PET-EARL/
+    manifest_csv: ./data/manifest.csv
+    active_domains:
+        - a100
+        - chb
+        - lacassagne
+        - nantes
+        - rennes
+    batch_size: 40              # 8 patchs/centre x 5 centres
+    patch_size: [16, 64, 64]
+    num_workers: 8
+    patches_per_epoch: 6000
+    val_patches_per_epoch: 1200
+    p_body: 0.90
+    body_threshold: 0.2
+    coord_stride: 4
+    in_memory: true
+
+model:
+    in_channels: 1
+    out_channels: 1
+    spatial_dims: 3
+    hidden_channels: [32, 64, 128, 256]
+    kernel_sizes: [3, 3, 3, 3]
+    strides: [[1, 1, 1], [1, 2, 2], [1, 2, 2], [2, 2, 2]]
+    num_res_blocks: 1
+    num_groups: 8               # 100% GroupNorm partout (zero BatchNorm interne)
+    dropout: 0.0
+    use_res_block: true
+    learnable_interpolation: true
+    use_skip_gates: true        # Toutes les skips conservees (y compris s0)
+    use_residual: false
+    alpha_residual: 1.0
+
+pipeline:
+    num_domains: 5
+
+    # Adversaire image-level (PatchResNet3D BatchNorm3d sur [x_hat, 10*(x_hat - Gauss1.5(x_hat))])
+    img_clf_base_channels: 32
+    img_clf_hidden_dim: 128
+    img_clf_norm_type: batch
+    img_clf_num_groups: 8
+    img_clf_dropout: 0.2
+    img_clf_use_hf_channel: true
+    img_clf_hf_gain: 10.0
+    img_clf_hf_sigma_xy: 1.5    # Garde la bande PSF/bruit 2-7mm visible au discriminateur
+    img_clf_hf_sigma_z: 1.5
+    img_clf_use_spectral_norm: false
+    img_clf_weight: 1.0
+    img_conf_weight: 1.0
+    bn_recalib_batches: 25
+
+    # Classifieur radiomique differentiable cible Rad27
+    use_radiomics_clf: true
+    rad_spatial_mode: hf_6
+    rad_use_fft: false
+    rad_use_soft_glcm: true
+    rad_use_glcm_extended: true
+    rad_use_soft_glrlm: true
+    rad_use_soft_gldm: true
+    rad_fo_mode: targeted_4
+    rad_clf_hidden_dim: 128
+    rad_clf_weight: 1.0
+    rad_conf_weight: 1.0
+    rad_body_suv_threshold: 0.2
+
+    # Stage 2 direct depuis --init-weights stage1_final_epoch=019 (mettre warmup_epochs: 20 si depart de zero)
+    warmup_epochs: 0
+    max_epochs: 120
+    rec_weight: 1.0
+    ssim_weight: 0.1
+
+    # Reconstruction Stage 2 propre (L1 lissee + L1 voxel douce + SSIM legere + ancres SUV)
+    stage2_lowfreq_weight: 1.0  # Poids de la L1 lissee (gaussienne)
+    lowfreq_mode: gaussian
+    lowfreq_sigma_xy: 1.0       # FWHM ~4.7mm (au lieu de 7.1mm en v1)
+    lowfreq_sigma_z: 1.0
+    stage2_l1_weight: 0.30      # Ancrage L1 voxel doux (evite flou extreme et striures)
+    stage2_ssim_weight: 0.05    # Nettete structurale legere
+    stage2_suv_mean_weight: 0.20
+    stage2_suv_energy_weight: 0.04
+    suv_anchor_body_threshold: 0.2
+
+    # Ratio main/conf calme a 10:1 (au lieu de 2:1) + rampe douce sur 10 epoques
+    k_conf_steps: 1
+    conf_exclude_out_conv: true
+    lr_main: 2.0e-5
+    lr_main_stage2: 2.0e-5
+    lr_dm: 2.0e-5
+    lr_dm_stage2: 2.0e-5
+    lr_conf_init: 5.0e-7
+    lr_conf: 2.0e-6
+    conf_ramp_epochs: 10
+    weight_decay: 1.0e-6
+    dm_weight_decay: 1.0e-4
+    lambda_composite: 0.1
+    suv_global_log_max: 6.0
+
+model_checkpoint:
+    monitor: val/composite_score
+    filename: "stage{stage:.0f}-epoch={epoch:03d}-rec={val/rec_loss:.4f}-dm={val/domain_acc:.3f}-rad={val/rad_domain_acc:.3f}"
+    every_n_epochs: 1
+    save_last: true
+    save_top_k: 5
+    mode: min
+    verbose: true
+    auto_insert_metric_name: false
+
+trainer:
+    precision: bf16-mixed
+    accelerator: gpu
+    devices: 1
+    log_every_n_steps: 1
+    min_epochs: 10
+    max_epochs: 120
+    check_val_every_n_epoch: 1
+    num_sanity_val_steps: 0
